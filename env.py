@@ -20,6 +20,8 @@ DIR = os.path.abspath(DIR)
 CACHE = os.path.abspath(CACHE)
 TMP = os.path.abspath(TMP)
 
+FRIENDLYNAMES_DB = os.path.join(DIR, "friendlynames.db")
+
 DEFAULT_WWISE_PROJECT = posixpath.join(
     DIR, "AudioConversionTemplate/AudioConversionTemplate.wproj")
 

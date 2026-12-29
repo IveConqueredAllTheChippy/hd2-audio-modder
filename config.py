@@ -1,30 +1,47 @@
+import json
 import os
 import pickle
 import tkinter.messagebox as message_box
 import tkinter.filedialog as file_dialog
 import pathlib
 
+from env import DIR
 from log import logger
+
+CONFIG_PATH = os.path.join(DIR, "config.json")
+OLD_CONFIG_PATH = os.path.join(DIR, "config.pickle")
+
+# name -> type; anything else in the file is ignored
+CONFIG_FIELDS = {
+    "game_data_path": str,
+    "recent_files": list,
+    "theme": str,
+    "ui_scale": float,
+    "rowheight_scale": float,
+    "rad_tools_path": str,
+    "wwise_path": str,
+    "workspace_paths": set,
+}
 
 class Config:
 
     def __init__(self,
                  game_data_path: str,
-                 recent_files: list[str] = [],
+                 recent_files: list[str] | None = None,
                  theme: str = "dark_mode",
                  ui_scale: float = 1.0,
                  rowheight_scale: float = 1.0,
                  rad_tools_path: str = "",
                  wwise_path: str = "",
-                 workspace_paths: set[str] = set()):
+                 workspace_paths: set[str] | None = None):
         self.game_data_path = game_data_path
         self.rad_tools_path = rad_tools_path
         self.wwise_path = wwise_path
-        self.recent_files = recent_files
+        self.recent_files = [] if recent_files is None else recent_files
         self.theme = theme
         self.ui_scale = ui_scale
         self.rowheight_scale = rowheight_scale
-        self.workspace_paths = workspace_paths
+        self.workspace_paths = set() if workspace_paths is None else workspace_paths
 
     """
     @return (int): A status code to tell whether there are new workspace being 
@@ -38,13 +55,22 @@ class Config:
         self.workspace_paths.add(workspace_path)
         return 0 
 
-    def save_config(self, config_path: str = "config.pickle"):
+    def to_dict(self) -> dict:
+        data = {name: getattr(self, name) for name in CONFIG_FIELDS}
+        data["workspace_paths"] = sorted(self.workspace_paths)
+        return data
+
+    def save_config(self, config_path: str = CONFIG_PATH):
+        """
+        Write to a temporary file first, so a crash can't leave half a config
+        """
+        temp_path = f"{config_path}.tmp"
         try:
-            with open(config_path, "wb") as f:
-                pickle.dump(self, f)
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(self.to_dict(), f, indent=4)
+            os.replace(temp_path, config_path)
         except Exception as e:
-            logger.error("Error occur when serializing configuration")
-            logger.error(e)
+            logger.error(f"Error occurred when saving the configuration: {e}")
 
     def get_workspace_paths(self) -> set[str]:
         # Validate and update all workspace paths to ensure they exists
@@ -55,80 +81,91 @@ class Config:
     def get(self, attr: str, default=None):
         return getattr(self, attr, default)
 
-def load_config(config_path: str = "config.pickle") -> Config | None:
-    if os.path.exists(config_path):
-        cfg: Config | None = None
+class ConfigUnpickler(pickle.Unpickler):
+    """
+    Older versions stored the configuration as a pickle, which can run any code
+    when it is loaded. Only allow the two types such a file really contains.
+    """
+
+    def find_class(self, module, name):
+        if name == "Config" and module in ("config", "__main__"):
+            return Config
+        if (module, name) == ("builtins", "set"):
+            return set
+        raise pickle.UnpicklingError(f"Unexpected type in configuration: {module}.{name}")
+
+def _from_dict(data: dict) -> Config:
+    config = Config("")
+    for name, field_type in CONFIG_FIELDS.items():
+        if name not in data:
+            continue
         try:
-            # Reading existence configuration
-            with open(config_path, "rb") as f:
-                cfg = pickle.load(f)
-            if not isinstance(cfg, Config):
-                raise ValueError("Invalid configuration data")
-        except Exception as e:
-            logger.critical("Error occurred when de-serializing configuration")
-            logger.critical(e)
-            logger.critical(f"Delete {config_path} to resolve the error")
-            cfg = None
-        if cfg == None:
-            return None
-        if not os.path.exists(cfg.game_data_path):
-            # Old game data path is no longer valid, require update
-            game_data_path: str | None = _select_game_data_path()
-            if game_data_path is None:
-                return None
-            cfg.game_data_path = game_data_path
-            cfg.workspace_paths = set([p for p in cfg.workspace_paths 
-                                   if os.path.exists(p)])
-        # For backwards compatibility with configuration created before these 
-        # were added
-        cfg.theme = cfg.get("theme", "dark_mode")
-        cfg.ui_scale = cfg.get("ui_scale", 1.0)
-        cfg.rad_tools_path = cfg.get("rad_tools_path", "")
-        cfg.wwise_path = cfg.get("wwise_path", "")
-        cfg.rowheight_scale = cfg.get("rowheight_scale", 1.0)
-        cfg.recent_files = cfg.get("recent_files", [])
-        cfg.recent_files = [file for file in cfg.recent_files if os.path.exists(file)]
-        cfg.save_config()
-        #print(cfg.wwise_path)
-        return cfg
+            setattr(config, name, field_type(data[name]))
+        except (TypeError, ValueError):
+            logger.warning(f"Ignoring invalid value for setting {name}")
+    return config
 
-    game_data_path: str | None = _select_game_data_path()
-    if game_data_path is None:
-        return None
-    new_cfg: Config = Config(game_data_path)
-    new_cfg.save_config(config_path)
+def _read_config(config_path: str, old_config_path: str) -> Config | None:
+    try:
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                return _from_dict(json.load(f))
+        if os.path.exists(old_config_path):
+            with open(old_config_path, "rb") as f:
+                return _from_dict(vars(ConfigUnpickler(f).load()))
+    except Exception as e:
+        logger.error(f"Unable to read the configuration, starting with a new one: {e}")
+    return None
 
-    return new_cfg
+def load_config(config_path: str = CONFIG_PATH, old_config_path: str = OLD_CONFIG_PATH) -> Config:
+    config = _read_config(config_path, old_config_path)
+    if config is None:
+        config = Config("")
 
-def _select_game_data_path() -> str | None:
+    if not os.path.exists(config.game_data_path):
+        config.game_data_path = select_game_data_path() or ""
+
+    config.get_workspace_paths()
+    config.recent_files = [file for file in config.recent_files if os.path.exists(file)]
+    config.save_config(config_path)
+    return config
+
+def find_game_data_path(selected_path: str) -> str | None:
+    """
+    Accept any folder in or above the game's folder, as far up as steamapps
+    """
+    path = pathlib.Path(selected_path)
+    candidates = [path, *path.parents][:4]
+    candidates += [path / "Helldivers 2", path / "common" / "Helldivers 2", path / "steamapps" / "common" / "Helldivers 2"]
+    for candidate in candidates:
+        data = candidate if candidate.name.lower() == "data" else candidate / "data"
+        if data.parent.name.lower() == "helldivers 2" and data.is_dir():
+            return str(data)
+    return None
+
+def select_game_data_path(parent=None) -> str:
+    """
+    @return (str): The selected path; empty if the user cancelled
+    """
+    options = {} if parent is None else {"parent": parent}
     while True:
-        game_data_path: str = file_dialog.askdirectory(
+        selected_path = file_dialog.askdirectory(
             mustexist=True,
-            title="Locate game data directory for Helldivers 2"
+            title="Locate game data directory for Helldivers 2",
+            **options
         )
-        if os.path.exists(game_data_path):
-            path = pathlib.Path(game_data_path)
-            if path.match("*/steamapps/common/Helldivers 2/data"):
-                return game_data_path
-            elif path.match("*/steamapps/common/Helldivers 2/*") or path.match("*/steamapps/common/Helldivers 2/*/*"):
-                for parent_path in path.parents:
-                    if parent_path.match("*/steamapps/common/Helldivers 2") and os.path.exists(os.path.join(str(parent_path), "data")):
-                        return os.path.join(str(parent_path), "data")
-            elif path.match("*/steamapps/common/Helldivers 2"):
-                if os.path.exists(os.path.join(str(path), "data")):
-                    return os.path.join(str(path), "data")
-            elif path.match("*/steamapps/common"):
-                if os.path.exists(os.path.join(str(path), "data")):
-                    return os.path.join(str(path), "data")
-            elif path.match("*/steamapps"):
-                if os.path.exists(os.path.join(str(path), "common", "Helldivers 2", "data")):
-                    return os.path.join(str(path), "common", "Helldivers 2", "data")
-        if not game_data_path:
+        if not selected_path:
             return ""
-        response = message_box.askyesnocancel(title="Unexpected folder location", message=f"{game_data_path} does not appear to be the default install location for Helldivers 2. Would you like to use this as your game data folder?")
-        if response == None or response == ():
+        game_data_path = find_game_data_path(selected_path)
+        if game_data_path is not None:
+            return game_data_path
+        response = message_box.askyesnocancel(
+            title="Unexpected folder location",
+            message=f"{selected_path} does not appear to be the default install location for Helldivers 2. "
+                     "Would you like to use this as your game data folder?",
+            **options
+        )
+        if response is None:
             return ""
         if response:
-            return game_data_path
-        if not response:
-            pass
+            return selected_path

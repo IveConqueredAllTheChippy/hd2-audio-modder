@@ -1,5 +1,7 @@
 import logging
 import logging.handlers
+import os
+import sys
 
 
 default_formatter = logging.Formatter(
@@ -11,7 +13,15 @@ default_formatter = logging.Formatter(
     "msg:\"%(message)s\"}"
 )
 
-default_file_handler = logging.handlers.RotatingFileHandler("log.txt", backupCount=2)
+if getattr(sys, "frozen", False):
+    log_folder = os.path.dirname(os.path.abspath(sys.argv[0]))
+else:
+    log_folder = os.path.dirname(os.path.abspath(__file__))
+
+try:
+    default_file_handler = logging.handlers.RotatingFileHandler(os.path.join(log_folder, "log.txt"), backupCount=2, encoding="utf-8")
+except OSError: # read only folder
+    default_file_handler = logging.NullHandler()
 try:
     default_file_handler.doRollover()
 except:

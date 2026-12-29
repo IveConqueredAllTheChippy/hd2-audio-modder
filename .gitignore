@@ -5,13 +5,15 @@ build/
 dist/
 tests/mockup/
 vgmstream-win64/
-vgmstream-linux/
+vgmstream-linux
 vgmstream-macos/
 __pycache__/
 **/.tmp
 **/.venv
 **/.vscode
 **/database
-**/log.txt
+**/log.txt*
 **/*.pickle
 **/database*
+config.json
+friendlynames.db

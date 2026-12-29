@@ -10,10 +10,8 @@ import py7zr
 import pathlib
 import zipfile
 import xml.etree.ElementTree as etree
-import requests
 import json
 import logging
-import queue
 import PIL.Image
 import PIL.ImageTk
 import random
@@ -39,6 +37,8 @@ import asyncio
 import threading
 
 import config as cfg
+import updates
+from tasks import TaskManager, UIQueue, async_task, task
 import db
 import log
 import fileutil
@@ -59,24 +59,41 @@ import sys #added by pito
 WINDOW_WIDTH = 1480
 WINDOW_HEIGHT = 848
 VERSION = "1.20.2"
+ICON = os.path.join(DIR, "icon.ico")
 
 def resource_path(relative_path):
     try:
         base_path = sys._MEIPASS
     except Exception:
-        base_path = os.path.abspath(".")
+        base_path = DIR
 
     return os.path.join(base_path, relative_path)
     
+def describe_error(error: BaseException) -> str:
+    if isinstance(error, KeyError) and error.args:
+        return str(error.args[0])
+    return str(error) or type(error).__name__
+
 class WorkspaceEventHandler(FileSystemEventHandler):
 
     # TO-DO: Change get_item_by_path to return all matches, not just the first
 
-    def __init__(self, workspace):
+    def __init__(self, workspace, ui_queue: UIQueue):
         self.workspace = workspace
+        self.ui_queue = ui_queue
 
+    # Watchdog calls these from its own thread
     def on_created(self, event: FileSystemEvent) -> None:
-        src_ext = os.path.splitext(event.src_path)[1]
+        self.ui_queue.call(self.item_created, event)
+
+    def on_deleted(self, event: FileSystemEvent) -> None:
+        self.ui_queue.call(self.item_deleted, event)
+
+    def on_moved(self, event: FileSystemEvent) -> None:
+        self.ui_queue.call(self.item_moved, event)
+
+    def item_created(self, event: FileSystemEvent) -> None:
+        src_ext = os.path.splitext(event.src_path)[1].lower()
         if ".patch" in src_ext or src_ext in SUPPORTED_AUDIO_TYPES or event.is_directory:
             parent = pathlib.Path(event.src_path).parents[0]
             parent_items = self.get_items_by_path(parent)
@@ -99,21 +116,21 @@ class WorkspaceEventHandler(FileSystemEventHandler):
                                                    values=[event.src_path],
                                                    tags="dir" if event.is_directory else "file")
         
-    def on_deleted(self, event: FileSystemEvent) -> None:
+    def item_deleted(self, event: FileSystemEvent) -> None:
         matching_items = self.get_items_by_path(event.src_path)
         for item in matching_items:
             self.workspace.delete(item)
         
     # moved/renamed WITHIN SAME DIRECTORY
     # changing directories will fire a created and deleted event
-    def on_moved(self, event: FileSystemEvent) -> None:
+    def item_moved(self, event: FileSystemEvent) -> None:
         matching_items = self.get_items_by_path(event.src_path)
         new_item_name = os.path.basename(event.dest_path)
         new_parent_items = self.get_items_by_path(pathlib.Path(event.dest_path).parents[0])
-        dest_ext = os.path.splitext(event.dest_path)[1]
+        dest_ext = os.path.splitext(event.dest_path)[1].lower()
         for item in matching_items:
             self.workspace.delete(item)
-        if ".patch" in dest_ext or dest_ext in SUPPORTED_AUDIO_TYPES or event.is_directory: 
+        if new_parent_items and (".patch" in dest_ext or dest_ext in SUPPORTED_AUDIO_TYPES or event.is_directory):
             idx = 0
             for i in self.workspace.get_children(new_parent_items[0]):
                 if event.is_directory and self.workspace.item(i, option="tags")[0] != "dir":
@@ -263,8 +280,8 @@ class FileUploadWindow:
         self.root = Toplevel(parent)
         self.root.geometry("500x500")
         try:
-            if os.path.exists("icon.ico"):
-                self.root.iconbitmap("icon.ico")
+            if os.path.exists(ICON):
+                self.root.iconbitmap(ICON)
         except:
             pass
         self.root.title("Select Mods to Combine")
@@ -321,6 +338,15 @@ class FileUploadWindow:
         if self.callback is not None:
             self.callback([])
             
+NO_PATH = "Not set"
+
+def display_path(path: str) -> str:
+    # Older versions saved an empty path as "."
+    return os.path.normpath(path) if path and path != "." else NO_PATH
+
+def stored_path(text: str) -> str:
+    return "" if text == NO_PATH else text
+
 class OptionsWindow:
     
     def __init__(self, parent, config, callback=None):
@@ -375,7 +401,7 @@ class OptionsWindow:
         self.theme_frame.grid(row=3, column=1, columnspan=2, sticky="we")
         
         self.game_data_path_title = ttk.Label(self.config_frame, font=('Segoe UI', 12), text="Game Data Path:")
-        self.game_data_path = ttk.Label(self.config_frame, font=('Segoe UI', 12), text=os.path.normpath(self.config.game_data_path))
+        self.game_data_path = ttk.Label(self.config_frame, font=('Segoe UI', 12), text=display_path(self.config.game_data_path))
         self.game_data_path_button = ttk.Button(self.config_frame, text="Change path", command=self.change_game_data_path_button_pressed)
         self.game_data_path_title.grid(row=4, column=0, sticky="e")
         self.game_data_path.grid(row=4, column=1)
@@ -383,7 +409,7 @@ class OptionsWindow:
 
         self.rad_tools_path_title = ttk.Label(self.config_frame, font=('Segoe UI', 12), text="RAD Video Tools Path:")
         self.rad_tools_path = ttk.Label(self.config_frame, font=('Segoe UI', 12),
-                                        text=os.path.normpath(self.config.rad_tools_path))
+                                        text=display_path(self.config.rad_tools_path))
         self.rad_tools_path_button = ttk.Button(self.config_frame, text="Change path",
                                                 command=self.change_rad_tools_path_button_pressed)
         self.rad_tools_path_title.grid(row=5, column=0, sticky="e")
@@ -392,7 +418,7 @@ class OptionsWindow:
 
         self.wwise_path_title = ttk.Label(self.config_frame, font=('Segoe UI', 12), text="Wwise Path:")
         self.wwise_path = ttk.Label(self.config_frame, font=('Segoe UI', 12),
-                                        text=os.path.normpath(self.config.wwise_path))
+                                        text=display_path(self.config.wwise_path))
         self.wwise_path_button = ttk.Button(self.config_frame, text="Change path",
                                                 command=self.change_wwise_path_button_pressed)
         self.wwise_path_title.grid(row=6, column=0, sticky="e")
@@ -425,40 +451,6 @@ class OptionsWindow:
         #self.treeview_text_scale.set(new_value)
         self.treeview_text_scale_label.config(text=str(self.treeview_text_scale_var.get()))
         
-    def select_game_data_path(self):
-        while True:
-            game_data_path: str = filedialog.askdirectory(
-                parent=self.root,
-                mustexist=True,
-                title="Locate game data directory for Helldivers 2"
-            )
-            if os.path.exists(game_data_path):
-                path = pathlib.Path(game_data_path)
-                if path.match("*/steamapps/common/Helldivers 2/data"):
-                    return game_data_path
-                elif path.match("*/steamapps/common/Helldivers 2/*") or path.match("*/steamapps/common/Helldivers 2/*/*"):
-                    for parent_path in path.parents:
-                        if parent_path.match("*/steamapps/common/Helldivers 2") and os.path.exists(os.path.join(str(parent_path), "data")):
-                            return os.path.join(str(parent_path), "data")
-                elif path.match("*/steamapps/common/Helldivers 2"):
-                    if os.path.exists(os.path.join(str(path), "data")):
-                        return os.path.join(str(path), "data")
-                elif path.match("*/steamapps/common"):
-                    if os.path.exists(os.path.join(str(path), "Helldivers 2", "data")):
-                        return os.path.join(str(path), "Helldiver 2", "data")
-                elif path.match("*/steamapps"):
-                    if os.path.exists(os.path.join(str(path), "common", "Helldivers 2", "data")):
-                        return os.path.join(str(path), "common", "Helldivers 2", "data")
-            if not game_data_path:
-                return ""
-            response = askyesnocancel(parent=self.root, title="Unexpected folder location", message=f"{game_data_path} does not appear to be the default install location for Helldivers 2. Would you like to use this as your game data folder?")
-            if response == None or response == ():
-                return ""
-            if response:
-                return game_data_path
-            if not response:
-                pass
-
     def select_wwise_path(self):
         while True:
             wwise_path: str = filedialog.askdirectory(
@@ -501,7 +493,7 @@ class OptionsWindow:
             return ""
             
     def change_game_data_path_button_pressed(self):
-        new_path = self.select_game_data_path()
+        new_path = cfg.select_game_data_path(self.root)
         new_path = os.path.normpath(new_path)
         if new_path and new_path != ".":
             self.game_data_path.config(text=new_path)
@@ -512,8 +504,10 @@ class OptionsWindow:
             mustexist=True,
             title="Locate RAD Video Tools"
         )
+        if not folder_path:
+            return
         if not os.path.exists(os.path.join(folder_path, RAD_TOOLS)):
-            showerror(title="Missing Files", message="Unable to locate RAD Video Tools in this folder")
+            showerror(parent=self.root, title="Missing Files", message="Unable to locate RAD Video Tools in this folder")
             return
         new_path = os.path.normpath(folder_path)
         if new_path and new_path != ".":
@@ -537,8 +531,8 @@ class OptionsWindow:
     def apply_changes(self):
         self.config.rowheight_scale = self.rowheight_scale_var.get()
         self.config.ui_scale = self.treeview_text_scale_var.get()
-        self.config.game_data_path = self.game_data_path.cget("text")
-        self.config.rad_tools_path = self.rad_tools_path.cget("text")
+        self.config.game_data_path = stored_path(self.game_data_path.cget("text"))
+        self.config.rad_tools_path = stored_path(self.rad_tools_path.cget("text"))
         if os.path.exists(self.wwise_path.cget("text")) and os.path.isfile(self.wwise_path.cget("text")):
             self.config.wwise_path = self.wwise_path.cget("text")
         self.config.theme = self.theme_var.get()
@@ -680,12 +674,24 @@ class MusicTrackWindow:
         
         #self.graph = Graph(self.frame)
         
+    def get_display_id(self, source_id):
+        """
+        Streams are listed by resource ID, which contains the folder of the bank
+        """
+        for source in self.track.sources:
+            if source.source_id == source_id and source.stream_type == BANK:
+                return source_id
+        folder = "content/audio"
+        if self.track.soundbanks:
+            folder = os.path.dirname(self.track.soundbanks[0].get_name()) or folder
+        return murmur64_hash(f"{folder}/{source_id}".encode("utf-8"))
+
     def play_audio(self):
         selection = self.source_selection_listbox.get(self.source_selection_listbox.curselection()[0])
         id = selection.split(" ")[1]
         selection = int(id)
         for t in self.track.track_info:
-            if t.source_id == selection or murmur64_hash(f"content/audio/{t.source_id}".encode("utf-8")) == selection:
+            if t.source_id == selection or self.get_display_id(t.source_id) == selection:
                 self.play(selection)
                 break
         
@@ -702,7 +708,7 @@ class MusicTrackWindow:
         id = selection.split(" ")[1]
         selection = int(id)
         for t in self.track.track_info:
-            if t.source_id == selection or murmur64_hash(f"content/audio/{t.source_id}".encode("utf-8")) == selection or t.event_id == selection:
+            if t.source_id == selection or self.get_display_id(t.source_id) == selection or t.event_id == selection:
                 track_info_struct = t
                 break
                 
@@ -739,7 +745,7 @@ class MusicTrackWindow:
         self.source_selection_listbox.delete(0, 'end')
         for track_info_struct in self.track.track_info:
             if track_info_struct.source_id != 0:
-                resource_id = murmur64_hash(f"content/audio/{track_info_struct.source_id}".encode("utf-8"))
+                resource_id = self.get_display_id(track_info_struct.source_id)
                 self.source_selection_listbox.insert(END, f"Audio {resource_id}")
             else:
                 self.source_selection_listbox.insert(END, f"Event {track_info_struct.event_id}")
@@ -776,7 +782,7 @@ class MusicTrackWindow:
             if source.stream_type == BANK:
                 pass
             else:
-                source_id = murmur64_hash(f"content/audio/{source_id}".encode("utf-8"))
+                source_id = self.get_display_id(source_id)
             if track.clip_automations[i].auto_type == 0: #VOLUME
                 g.set_xlabel("time (s)")
                 g.set_ylabel("Volume Adjustment")
@@ -1404,197 +1410,11 @@ class ArchiveSearch(ttk.Entry):
         self.entries = entries
         self.delete(0, tkinter.END)
         
-class TaskItem:
-    
-    def __init__(self, thread, name):
-        self.thread = thread
-        self.name = name
-        
-    def get_thread(self):
-        return self.thread
-        
-    def get_name(self):
-        return self.name
-        
-class AsyncTaskItem:
-    
-    def __init__(self, future, name):
-        self.future = future
-        self.name = name
-        
-    def get_name(self):
-        return self.name
-        
-    def get_future(self):
-        return self.future
-        
-class TaskManager:
-    
-    def __init__(self):
-        self.async_event_loop = EventLoop()
-        self.async_task_list = []
-        self.sync_task_queue = queue.Queue()
-        self.sync_thread_running = False
-        self.async_task_running = False
-        self.sync_thread = None
-        self.progress_frame = None
-        
-    def schedule(self, name, callback, task, *args, **kwargs):
-        task = self.sync_wrapper(task, callback)
-        t = threading.Thread(target=task, args=args, kwargs=kwargs)
-        item = TaskItem(t, name)
-        if self.sync_thread_running:
-            self.sync_task_queue.put(item)
-        else:
-            self.start_task(item)
-            
-    def schedule_in_new_thread(self, name, callback, task, *args, **kwargs):
-        task = self.sync_wrapper(task, callback)
-        t = threading.Thread(target=task, args=args, kwargs=kwargs)
-        t.start()
-        
-    def shutdown_async_tasks(self):
-        for item in self.async_task_list:
-            item.get_future().cancel()
-            
-    def start_task(self, task_item):
-        assert not self.sync_thread_running, "Tried to start new sync task with task already running!"
-        self.sync_thread_running = True
-        self.sync_thread = task_item.get_thread()
-        self.start_progress_frame()
-        self.set_progress_frame_text(task_item.get_name())
-        self.sync_thread.start()
-            
-    def set_progress_frame(self, frame):
-        self.progress_frame = frame
-        
-    def set_progress_frame_text(self, text):
-        if self.progress_frame is not None:
-            self.progress_frame.set_text(text)
-            
-    def start_progress_frame(self):
-        if self.progress_frame is not None:
-            self.progress_frame.set_mode(mode=ProgressFrame.INDETERMINATE_AUTO)
-            
-    def stop_progress_frame(self):
-        if self.progress_frame is not None:
-            self.progress_frame.set_mode(mode=ProgressFrame.DONE)
-            self.progress_frame.set_text("Done")
-        
-    def schedule_async(self, name, callback, task, *args, **kwargs):
-        callback = self.async_wrapper(callback)
-        future = self.async_event_loop.start_task(callback, task, *args, **kwargs)
-        if not self.sync_thread_running and not self.async_task_running:
-            self.start_progress_frame()
-            self.set_progress_frame_text(name)
-        self.async_task_list.append(AsyncTaskItem(future, name))
-        self.async_task_running = True
-    
-    def async_wrapper(self, callback):
-        if callback is not None:
-            def wrapper(future):
-                try:
-                    callback(*future.result())
-                finally:
-                    self.async_task_finished(future)
-        else:
-            def wrapper(future):
-                self.async_task_finished(future)
-        return wrapper
-        
-    def sync_wrapper(self, task, callback):
-        if task is not None and callback is not None:
-            def wrapper(*args, **kwargs):
-                try:
-                    result = task(*args, **kwargs)
-                    callback(*result)
-                finally:
-                    self.sync_task_finished()
-        elif task is not None:
-            def wrapper(*args, **kwargs):
-                try:
-                    task(*args, **kwargs)
-                finally:
-                    self.sync_task_finished()
-        elif callback is not None:
-            def wrapper(*args, **kwargs):
-                try:
-                    args = args + tuple(kwargs.values())
-                    callback(*args)
-                finally:
-                    self.sync_task_finished()
-        else:
-            def wrapper(*args, **kwargs):
-                self.sync_task_finished()
-        return wrapper
-        
-    def async_task_finished(self, future):
-        for index, item in enumerate(self.async_task_list):
-            if item.get_future() is future:
-                break
-        self.async_task_list.remove(item)
-        if index == 0 and not self.sync_thread_running:
-            if len(self.async_task_list) > 0:
-                task_item = self.async_task_list[0]
-                self.start_progress_frame()
-                self.set_progress_frame_text(task_item.get_name())
-            else:
-                self.stop_progress_frame()
-                self.async_task_running = False
-        
-    def sync_task_finished(self):
-        self.sync_thread_running = False
-        if not self.sync_task_queue.empty():
-            task_item = self.sync_task_queue.get()
-            self.start_task(task_item)
-        else:
-            self.sync_thread = None
-            if len(self.async_task_list) > 0:
-                task_item = self.async_task_list[0]
-                self.start_progress_frame()
-                self.set_progress_frame_text(task_item.get_name())
-            else:
-                self.stop_progress_frame()
-    
-class EventLoop:
-    
-    def __init__(self):
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.run_asyncio_loop, args=(self.loop,), daemon=True)
-        self.thread.start()
-    
-    def start_task(self, callback, coroutine, *args, **kwargs):
-        future = asyncio.run_coroutine_threadsafe(coroutine(*args, **kwargs), self.loop)
-        future.add_done_callback(callback)
-        return future
-
-    def run_asyncio_loop(self, loop):
-        asyncio.set_event_loop(loop)
-        loop.run_forever()
-    
-    def get_loop(self):
-        return self.loop
-        
-def task(func):
-    def wrapper(*args, **kwargs):
-        result = func(*args, **kwargs)
-        if not type(result) is tuple:
-            result = (result,)
-        return result
-    return wrapper
-    
-def async_task(func):
-    async def wrapper(*args, **kwargs):
-        result = await func(*args, **kwargs)
-        if not type(result) is tuple:
-            result = (result,)
-        return result
-    return wrapper
-
-def callback(callback):
-    def wrapper(*args, **kwargs):
-        args[0].root.after_idle(callback, *args)
-    return wrapper
+def callback(func):
+    """
+    Marks a function that runs on the interface thread when a task is done
+    """
+    return func
 
 class AudioPlayerWindow:
 
@@ -1639,7 +1459,7 @@ class AudioPlayerWindow:
         self.play_button.configure(command=callback)
 
     def play_audio(self, sound_id: int, sound_data: bytearray):
-        self.sound_handler.play_audio(sound_id, sound_data, callback=self.audio_finished)
+        self.sound_handler.play_audio(sound_id, sound_data, callback=partial(self.ui_queue.call, self.audio_finished, sound_id))
         self.name_label.configure(text=f"Now Playing: {sound_id}.wem")
 
     def set_new_audio(self, duration):
@@ -1656,7 +1476,9 @@ class AudioPlayerWindow:
         self.audio_ended = False
         self.start_label.configure(text=f"{int(float(time)//60):02}:{float(time)%60:05.2f}")
 
-    def audio_finished(self):
+    def audio_finished(self, sound_id=None):
+        if sound_id != self.sound_handler.audio_id:
+            return # another sound was started in the meantime
         self.time_var.set(self.audio_duration)
         self.start_label.configure(text=f"{int(float(self.audio_duration)//60):02}:{float(self.audio_duration)%60:05.2f}")
         self.audio_playing = False
@@ -1704,19 +1526,20 @@ class MainWindow:
         self.name_lookup = lookup_store
         self.sound_handler = SoundHandler.get_instance()
         self.watched_paths = []
+        self.dump_limit: asyncio.Semaphore | None = None
         self.mod_handler = ModHandler.get_instance(lookup_store)
         self.mod_handler.create_new_mod("default")
         
-        self.task_manager = TaskManager()
-        self.active_task_ids = []
-        
         self.root = TkinterDnD.Tk()
+        self.ui_queue = UIQueue()
+        self.ui_queue.attach(self.root)
+        self.task_manager = TaskManager(self.ui_queue, on_error=self.task_failed)
         
         self.unsaved_changes = False
         
         try:
-            if os.path.exists("icon.ico"):
-                self.root.iconbitmap("icon.ico")
+            if os.path.exists(ICON):
+                self.root.iconbitmap(ICON)
         except:
             pass
         self.drag_source_widget = None
@@ -1726,7 +1549,7 @@ class MainWindow:
         self.options_window = None
         
         try:
-            self.root.tk.call("source", "azure.tcl")
+            self.root.tk.call("source", os.path.join(DIR, "azure.tcl"))
         except Exception as e:
             logger.critical("Error occurred when loading themes:")
             logger.critical(e)
@@ -1812,8 +1635,10 @@ class MainWindow:
         self.audio_player = AudioPlayerWindow(self.top_bar)
         self.audio_player.frame.pack()
         self.audio_player.set_slider_callback(self.update_audio_slider)
-        self.sound_handler.update_func = self.audio_player.set_time
+        # These are called from the audio thread
+        self.sound_handler.update_func = partial(self.ui_queue.call, self.audio_player.set_time)
         self.sound_handler.start_func = self.audio_player.set_new_audio
+        self.audio_player.ui_queue = self.ui_queue
                                                      
         self.window.add(self.treeview_panel)
         self.window.add(self.entry_info_panel)
@@ -1964,8 +1789,18 @@ class MainWindow:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.root.resizable(True, True)
+
+        updates.check_in_background(VERSION, partial(self.ui_queue.call, self.update_available))
         #async_mainloop(self.root)
         self.root.mainloop()
+
+    def update_available(self, release):
+        if tkinter.messagebox.askyesno(parent=self.root, title="Update", message=f"Version {release.version} is available. Open the download page?"):
+            webbrowser.open_new(release.page)
+
+    def task_failed(self, name, error):
+        self.check_modified()
+        showerror(parent=self.root, title=name, message=f"{name} did not finish:\n\n{describe_error(error)}\n\nThe details are in log.txt.")
 
     def update_audio_slider(self, time):
         self.sound_handler.seek(float(time))
@@ -1985,7 +1820,7 @@ class MainWindow:
         frame = Frame(new_window)
         frame.pack(fill="both", expand=True)
 
-        copyright_label = Label(frame, text = "Helldivers 2 Audio Modding Tool\n© 2025 RaidingForPants (Evelyn), all rights reserved.\n")
+        copyright_label = Label(frame, text = "Helldivers 2 Audio Modding Tool\n© 2025 RaidingForPants (Evelyn). MIT License.\n")
         copyright_label.pack()
 
         ko_fi_link = Label(frame, image=ko_fi_image, cursor="hand2")
@@ -2044,6 +1879,7 @@ class MainWindow:
     def on_close(self):
         if self.check_unsaved("You have unsaved changes, are you sure you want to exit?"):
             self.task_manager.shutdown_async_tasks()
+            self.observer.stop()
             self.root.destroy()
             # add in check for saving
         
@@ -2071,12 +1907,15 @@ class MainWindow:
     def workspace_save_selection(self, event):
         self.workspace_selection = self.workspace.selection()
         
-    def generate_task_id(self):
-        while True:
-            id = random.randint(0, 2**64-1)
-            if id not in self.active_task_ids:
-                break
-        return id
+    def create_dump_folder(self, output_folder):
+        name = time.strftime("dump_%Y-%m-%d_%H-%M-%S")
+        folder = os.path.join(output_folder, name)
+        index = 2
+        while os.path.exists(folder):
+            folder = os.path.join(output_folder, f"{name}_{index}")
+            index += 1
+        os.mkdir(folder)
+        return folder
         
     def show_options_window(self):
         if self.options_window is None:
@@ -2098,44 +1937,45 @@ class MainWindow:
     def combine_mods_callback(self, files):
         self.file_upload_window = None
         if len(files) == 1:
-            tkinter.messagebox.showinfo("You cannot combine only 1 mod!")
+            tkinter.messagebox.showinfo("Combine Mods", "Select at least two mods to combine.")
         elif len(files) > 1:
             current_mod = self.mod_handler.get_active_mod()
+            self.combine_mods_cleanup()
             combined_mod = self.mod_handler.create_new_mod("combined_mods_temp")
             self.mod_handler.set_active_mod(current_mod.name)
             self.task_manager.schedule(name="Processing Input Files", callback=self.combine_mods_soundbank_lookup, task=self.combine_mods_task, files=files, mod=combined_mod)
 
     @task
     def combine_mods_task(self, files, mod):
-        zip_files = [file for file in files if os.path.splitext(file)[1].lower() == ".zip"]
-        seven_z_files = [file for file in files if os.path.splitext(file)[1].lower() == ".7z"]
         patch_files = [file for file in files if ".patch_" in os.path.basename(file)]
-        index = 0
         # extract all files
-        for index, mod_file in enumerate(zip_files):
-            try:
-                zip = zipfile.ZipFile(mod_file)
-            except zipfile.BadZipFile:
-                showwarning(title="Invalid Zip File", message=f"File {mod_file} is not a valid zip file.")
+        for index, mod_file in enumerate(files):
+            extension = os.path.splitext(mod_file)[1].lower()
+            if extension not in (".zip", ".7z"):
                 continue
-            extract_location = os.path.join(CACHE, str(index))
-            os.mkdir(extract_location)
-            zip.extractall(path=extract_location)
-            files = [file for file in list_files_recursive(extract_location) if "patch" in os.path.splitext(file)[1]]
-            patch_files.extend(files)
-        for index, mod_file in enumerate(seven_z_files, start=index+1):
-            zip = py7zr.SevenZipFile(mod_file)
-            extract_location = os.path.join(CACHE, str(index))
-            os.mkdir(extract_location)
-            zip.extractall(path=extract_location)
-            files = [file for file in list_files_recursive(extract_location) if "patch" in os.path.splitext(file)[1]]
-            patch_files.extend(files)
+            extract_location = os.path.join(CACHE, f"combine_{index}")
+            shutil.rmtree(extract_location, ignore_errors=True)
+            try:
+                if extension == ".zip":
+                    with zipfile.ZipFile(mod_file) as archive:
+                        archive.extractall(path=extract_location)
+                else:
+                    with py7zr.SevenZipFile(mod_file) as archive:
+                        archive.extractall(path=extract_location)
+            except (zipfile.BadZipFile, py7zr.exceptions.ArchiveError) as e:
+                raise ValueError(f"{os.path.basename(mod_file)} is not a valid {extension[1:]} file.") from e
+            patch_files.extend(file for file in list_files_recursive(extract_location) if re.search(r"\.patch_\d+$", file))
+        patch_files = [file for file in patch_files if re.search(r"\.patch_\d+$", file)]
+        if not patch_files:
+            raise ValueError("There are no patch files in the selected mods.")
 
         # create list of soundbanks to load
         missing_soundbank_ids = []
         archives = set()
         for index, file in enumerate(patch_files):
             new_archive = GameArchive.from_file(file)
+            if new_archive is None:
+                raise ValueError(f"{os.path.basename(file)} is not a patch file.")
             if len(new_archive.text_banks) > 0:
                 archives.add("9ba626afa44a3aa3")
             missing_soundbank_ids.extend([soundbank_id for soundbank_id in new_archive.get_wwise_banks().keys()])
@@ -2148,59 +1988,45 @@ class MainWindow:
             if r.success:
                 archives.add(r.archive)
             else:
-                showerror(title="", message="Unable to complete automated mod merging; please merge manually.")
-                self.mod_handler.delete_mod("combined_mods_temp")
-                for file in os.listdir(CACHE):
-                    file = os.path.join(CACHE, file)
-                    try:
-                        if os.path.isfile(file):
-                            os.remove(file)
-                        elif os.path.isdir(file):
-                            shutil.rmtree(file)
-                    except:
-                        pass
-                return
-        for archive in archives:
-            archive = os.path.join(self.app_state.game_data_path, archive)
-            self.task_manager.schedule(name=f"Loading Archive {os.path.basename(archive)}", callback=None, task=task(mod.load_archive_file), archive_file=archive)
-        for file in files:
-            self.task_manager.schedule(name=f"Applying Patch {file}", callback=None, task=task(mod.import_patch), patch_file=file)
-        self.task_manager.schedule(name="Saving Output File", callback=None, task=self.combine_mods_write_output, mod=mod)
-        
-    @task    
-    def combine_mods_write_output(self, mod):
-        output_file = filedialog.asksaveasfilename(title="Save combined mod", filetypes=[("Zip Archive", "*.zip")], initialfile="combined_mod.zip")
-        if output_file:
-            mod.write_patch(CACHE)
-            zip = zipfile.ZipFile(output_file, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=3)
-            with open(os.path.join(CACHE, "9ba626afa44a3aa3.patch_0"), 'rb') as patch_file:
-                zip.writestr("9ba626afa44a3aa3.patch_0", patch_file.read())
-            if os.path.exists(os.path.join(CACHE, "9ba626afa44a3aa3.patch_0.stream")):
-                with open(os.path.join(CACHE, "9ba626afa44a3aa3.patch_0.stream"), 'rb') as stream_file:
-                    zip.writestr("9ba626afa44a3aa3.patch_0.stream", stream_file.read())
-            zip.close()
-            try:
-                os.remove(os.path.join(CACHE, "9ba626afa44a3aa3.patch_0"))
-                os.remove(os.path.join(CACHE, "9ba626afa44a3aa3.patch_0.stream"))
-            except:
-                pass
-        self.mod_handler.delete_mod("combined_mods_temp")
-        #self.mod_handler.set_active_mod(current_mod.name)
-        
-        for file in os.listdir(CACHE):
-            if os.path.splitext(file)[1] == ".bk2":
-                continue
-            file = os.path.join(CACHE, file)
-            try:
-                if os.path.isfile(file):
-                    os.remove(file)
-                elif os.path.isdir(file):
-                    shutil.rmtree(file)
-            except:
-                pass
-        
+                self.combine_mods_cleanup()
+                raise LookupError(f"Sound bank {soundbank_id} isn't in the list of known sound banks, so the mods can't be combined automatically. "
+                                  "Load the archive it is in and import the patches one by one instead.")
+        output_file = filedialog.asksaveasfilename(title="Save combined mod", defaultextension=".zip", filetypes=[("Zip Archive", "*.zip")], initialfile="combined_mod.zip")
+        if not output_file:
+            self.combine_mods_cleanup()
+            return
+        self.task_manager.schedule(name="Combining Mods", callback=self.combine_mods_finished, task=self.combine_mods_write_output,
+                                   mod=mod, archives=archives, files=files, output_file=output_file)
+
+    @task
+    def combine_mods_write_output(self, mod, archives, files, output_file):
+        try:
+            for archive in archives:
+                if not mod.load_archive_file(os.path.join(self.app_state.game_data_path, archive)):
+                    raise ValueError(f"Archive {archive} could not be loaded from the game data folder.")
+            for file in files:
+                if not mod.import_patch(file):
+                    raise ValueError(f"{file} could not be read.")
+            output_folder = os.path.join(CACHE, "combined")
+            os.makedirs(output_folder, exist_ok=True)
+            mod.write_patch(output_folder)
+            with zipfile.ZipFile(output_file, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+                for name in sorted(os.listdir(output_folder)):
+                    archive.write(os.path.join(output_folder, name), name)
+        finally:
+            self.combine_mods_cleanup()
+        return output_file
+
+    @callback
+    def combine_mods_finished(self, output_file):
+        tkinter.messagebox.showinfo("Combine Mods", f"The combined mod was saved as\n{output_file}")
+
     def combine_mods_cleanup(self):
-        pass
+        if self.mod_handler.has_mod("combined_mods_temp"):
+            self.mod_handler.delete_mod("combined_mods_temp")
+        for name in os.listdir(CACHE):
+            if name.startswith("combine"):
+                shutil.rmtree(os.path.join(CACHE, name), ignore_errors=True)
 
     def batch_migrate_patch(self):
         """
@@ -2239,65 +2065,58 @@ class MainWindow:
         if not tkinter.messagebox.askyesno("Confirm Batch Migration", message):
             return
 
+        self.task_manager.schedule(name="Migrating Patch Files", callback=self.batch_migrate_finished, task=self.batch_migrate_task,
+                                   directory=directory, patch_files=patch_files)
+
+    @task
+    def batch_migrate_task(self, directory, patch_files):
         # Create backup of entire directory
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        parent_dir = os.path.dirname(directory)
-        dir_name = os.path.basename(directory)
-        backup_dir = os.path.join(parent_dir, f"{dir_name}_backup_{timestamp}")
+        directory = os.path.normpath(directory)
+        backup_dir = f"{directory}_backup_{time.strftime('%Y%m%d_%H%M%S')}"
+        shutil.copytree(directory, backup_dir)
 
-        try:
-            shutil.copytree(directory, backup_dir)
-        except Exception as e:
-            tkinter.messagebox.showerror("Backup Error", f"Failed to create backup: {str(e)}")
-            return
-
-        migrated_count = 0
-        failed_count = 0
-
-        for patch_file in patch_files:
-            migration_mod = Mod("migrate", None)
+        failed = []
+        for index, patch_file in enumerate(patch_files):
+            self.ui_queue.call(self.progress_frame.set_text, f"Migrating patch {index+1} of {len(patch_files)}")
             try:
-                archives = set()
-                patch_content = GameArchive.from_file(patch_file)
-                patch_soundbanks = patch_content.get_wwise_banks()
-                patch_text = patch_content.get_text_banks()
-                if len(patch_text) > 0:
-                    archives.add("9ba626afa44a3aa3")
-                if self.name_lookup is not None and os.path.exists(self.app_state.game_data_path):
-                    for soundbank_id in patch_soundbanks.keys():
-                        r = self.name_lookup.lookup_soundbank(soundbank_id)
-                        if r.success:
-                            archives.add(r.archive)
-                        else:  # migration failure
-                            raise Exception(
-                                f"Unable to locate archive for soundbank {patch_soundbanks[soundbank_id].dep.data}")
-
-                for archive in archives:
-                    archive = os.path.join(self.app_state.game_data_path, archive)
-                    migration_mod.load_archive_file(archive)
-                migration_mod.import_patch(patch_file)
-
-                # Export the updated patch
-                output_filename = os.path.basename(patch_file)
-                output_dir = os.path.dirname(patch_file)
-                migration_mod.write_patch(output_dir, output_filename)
-
-                migrated_count += 1
-
+                self.migrate_patch(patch_file)
             except Exception as e:
-                failed_count += 1
-                logger.error(f"Failed to migrate {patch_file}: {str(e)}")
-                continue
+                logger.exception(f"Failed to migrate {patch_file}")
+                failed.append(f"{os.path.relpath(patch_file, directory)}: {describe_error(e)}")
+        return len(patch_files) - len(failed), failed, backup_dir
 
-        # Show results
-        result_message = (
-            f"Migration completed!\n\n"
-            f"Successfully migrated: {migrated_count}\n"
-            f"Failed: {failed_count}\n"
-            f"\nFull directory backup saved in: {backup_dir}"
-        )
+    def migrate_patch(self, patch_file):
+        migration_mod = Mod("migrate", None)
+        patch_content = GameArchive.from_file(patch_file)
+        if patch_content is None:
+            raise ValueError("Not a patch file")
+        if patch_content.get_video_sources():
+            raise ValueError("Patches with videos can't be migrated")
+        archives = set()
+        if patch_content.get_text_banks():
+            archives.add("9ba626afa44a3aa3")
+        for soundbank_id, bank in patch_content.get_wwise_banks().items():
+            r = self.name_lookup.lookup_soundbank(soundbank_id) if self.name_lookup is not None else None
+            if r is None or not r.success:
+                raise LookupError(f"Unable to locate archive for soundbank {bank.dep.data}")
+            archives.add(r.archive)
+        for archive in archives:
+            if not migration_mod.load_archive_file(os.path.join(self.app_state.game_data_path, archive)):
+                raise ValueError(f"Unable to load archive {archive}")
+        if not migration_mod.import_patch(patch_file):
+            raise ValueError("Unable to read the patch")
+        items = [*migration_mod.get_wwise_banks().values(), *migration_mod.get_wwise_streams().values(), *migration_mod.get_text_banks().values()]
+        if not any(item.modified for item in items):
+            raise ValueError("Nothing in this patch matches the current game files; the file was left as it is")
+        migration_mod.write_patch(os.path.dirname(patch_file), os.path.basename(patch_file))
 
-        tkinter.messagebox.showinfo("Batch Migration Complete", result_message)
+    @callback
+    def batch_migrate_finished(self, migrated, failed, backup_dir):
+        message = f"Successfully migrated: {migrated}\nFailed: {len(failed)}\n"
+        if failed:
+            message += "\n" + "\n".join(failed[:8]) + ("\n..." if len(failed) > 8 else "") + "\n"
+        message += f"\nFull directory backup saved in: {backup_dir}"
+        tkinter.messagebox.showinfo("Batch Migration Complete", message)
 
     def drop_import(self, event):
         self.drag_source_widget = None
@@ -2592,7 +2411,7 @@ class MainWindow:
 
     def import_video(self, video_ids: list[int], video_file: str = ""):
         if not video_file:
-            if RAD_TOOLS and os.path.exists(os.path.join(app_state.rad_tools_path, RAD_TOOLS)):
+            if RAD_TOOLS and os.path.exists(os.path.join(self.app_state.rad_tools_path, RAD_TOOLS)):
                 video_file = filedialog.askopenfilename(title="Select video file", filetypes=[("Video Files", "*.mp4 *.mov *.bk2")])
             else:
                 video_file = filedialog.askopenfilename(title="Select video file", filetypes=[("Bink Video", "*.bk2")])
@@ -2610,7 +2429,7 @@ class MainWindow:
     async def convert_to_bik(self, video_file: str, video_ids: list[int]):
         timestamp = int(time.time() * 1000)
         converted_filename = os.path.normpath(os.path.join(CACHE, f"{timestamp}.bk2"))
-        p = await asyncio.create_subprocess_exec(os.path.join(app_state.rad_tools_path, RAD_TOOLS), RAD_COMPRESS, video_file, converted_filename, "/V6344", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        p = await asyncio.create_subprocess_exec(os.path.join(self.app_state.rad_tools_path, RAD_TOOLS), RAD_COMPRESS, video_file, converted_filename, "/V6344", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         await p.wait()
         return converted_filename, video_ids
 
@@ -2622,7 +2441,7 @@ class MainWindow:
 
     def dump_video(self, video_id: int, output_file: str = ""):
         if not output_file:
-            if RAD_TOOLS and os.path.exists(os.path.join(app_state.rad_tools_path, RAD_TOOLS)):
+            if RAD_TOOLS and os.path.exists(os.path.join(self.app_state.rad_tools_path, RAD_TOOLS)):
                 output_file = filedialog.asksaveasfilename(title="Save video file",
                                                         filetypes=[("MP4", "*.mp4"), ("Bink Video", "*.bk2")])
             else:
@@ -2642,7 +2461,7 @@ class MainWindow:
     @async_task
     async def convert_from_bik(self, bik_file: str, output_file: str):
         output_file = os.path.normpath(output_file)
-        p = await asyncio.create_subprocess_exec(os.path.join(app_state.rad_tools_path, RAD_TOOLS), RAD_CONVERT, bik_file, output_file, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        p = await asyncio.create_subprocess_exec(os.path.join(self.app_state.rad_tools_path, RAD_TOOLS), RAD_CONVERT, bik_file, output_file, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         await p.wait()
         try:
             os.remove(bik_file)
@@ -2657,7 +2476,7 @@ class MainWindow:
         t.start()
 
     def play_bik(self, video_file: str):
-        subprocess.run([os.path.join(app_state.rad_tools_path, RAD_PLAY), video_file], stdout=subprocess.DEVNULL)
+        subprocess.run([os.path.join(self.app_state.rad_tools_path, RAD_PLAY), video_file], stdout=subprocess.DEVNULL)
         try:
             os.remove(video_file)
         except:
@@ -2666,13 +2485,19 @@ class MainWindow:
     def import_audio_files(self):
 
         if os.path.exists(self.app_state.wwise_path):
-            available_filetypes = [("Audio Files", " ".join(SUPPORTED_AUDIO_TYPES))]
+            available_filetypes = [("Audio Files", " ".join(f"*{t}" for t in SUPPORTED_AUDIO_TYPES))]
         else:
             available_filetypes = [("Wwise Vorbis", "*.wem")]
         files = filedialog.askopenfilenames(title="Choose files to import", filetypes=available_filetypes)
         if not files:
             return
-        file_dict = {file: [parse_filename(os.path.basename(file))] for file in files}
+        file_dict = {file: [parse_filename(os.path.basename(file))] for file in files if parse_filename(os.path.basename(file))}
+        skipped = [os.path.basename(file) for file in files if file not in file_dict]
+        if skipped:
+            showwarning(parent=self.root, title="Import", message="These files don't start with the ID of a sound, so there is nothing to replace. "
+                        "Right click a sound and choose \"Import audio\" to use them.\n\n" + "\n".join(skipped[:10]))
+        if not file_dict:
+            return
         self.import_files(file_dict)
         
     def import_files(self, file_dict):
@@ -2689,12 +2514,7 @@ class MainWindow:
         
     @task
     def import_files_task(self, file_dict):
-        try:
-            self.mod_handler.get_active_mod().import_files(file_dict)
-        except Exception as e:
-            self.progress_frame.set_mode(mode=ProgressFrame.DONE)
-            self.progress_frame.set_text("Done")
-            showwarning(title="Import Error", message=f"Error occurred during file import: {str(e)} Some imports may have been skipped.")
+        self.mod_handler.get_active_mod().import_files(file_dict)
         return file_dict
     
     @callback
@@ -2717,7 +2537,7 @@ class MainWindow:
         self.workspace_popup_menu = Menu(self.workspace, tearoff=0)
         self.workspace.configure(yscrollcommand=self.workspace_scroll_bar.set)
         self.render_workspace()
-        self.event_handler = WorkspaceEventHandler(self.workspace)
+        self.event_handler = WorkspaceEventHandler(self.workspace, self.ui_queue)
         self.observer = Observer()
         self.reload_watched_paths()
         self.observer.start()
@@ -2768,7 +2588,7 @@ class MainWindow:
         
     def targeted_import(self, targets):
         if os.path.exists(self.app_state.wwise_path):
-            available_filetypes = [("Audio Files", " ".join(SUPPORTED_AUDIO_TYPES))]
+            available_filetypes = [("Audio Files", " ".join(f"*{t}" for t in SUPPORTED_AUDIO_TYPES))]
         else:
             available_filetypes = [("Wwise Vorbis", "*.wem")]
         filename = askopenfilename(title="Select audio file to import", filetypes=available_filetypes)
@@ -2942,7 +2762,7 @@ class MainWindow:
                 audio_data = None
                 with open(values[0], "rb") as f:
                     audio_data = f.read()
-                self.sound_handler.play_audio(os.path.basename(os.path.splitext(values[0])[0]), audio_data, self.audio_player.audio_finished)
+                self.audio_player.play_audio(os.path.basename(os.path.splitext(values[0])[0]), audio_data)
 
     def set_language(self):
         global language
@@ -3041,36 +2861,34 @@ class MainWindow:
             if not output_folder:
                 return
             file_ids = [int(self.treeview.item(i, option="tags")[0]) for i in self.treeview.selection()]
-            task_id = self.generate_task_id()
-            self.active_task_ids.append(task_id)
-            task_folder = os.path.join(output_folder, f"dump_{task_id}")
-            os.mkdir(task_folder)
-            self.task_manager.schedule(name="Dumping Files", callback=None, task=self.dump_as_wav_setup_task, task_id=task_id, file_ids=file_ids, output_location=task_folder, with_seq=with_seq)
+            self.dump_files_as_wav(file_ids, self.create_dump_folder(output_folder), with_seq)
     
-    @task
-    def dump_as_wav_setup_task(self, task_id, file_ids, output_location, with_seq):
-        self.mod_handler.get_active_mod().create_dummy_bank(file_ids, os.path.join(output_location, "temp.bnk"))
-        self.task_manager.schedule_async(name="Dumping Files", callback=self.dump_as_wav_finished, task=self.dump_as_wav_task, file_ids=file_ids, output_folder=output_location, bank_filepath=os.path.join(output_location, "temp.bnk"), task_id=task_id, with_seq=with_seq)
-            
+    def dump_files_as_wav(self, file_ids, output_folder, with_seq=False):
+        self.task_manager.schedule_async(name="Dumping Files", callback=None, task=self.dump_as_wav_task, file_ids=file_ids, output_folder=output_folder, with_seq=with_seq)
+
     @async_task 
-    async def dump_as_wav_task(self, file_ids, output_folder, bank_filepath, task_id, with_seq):
-        await self.mod_handler.get_active_mod().dump_from_bank_file(output_folder=output_folder, bank_filepath=bank_filepath)
-        os.remove(bank_filepath)
-        for index, audio_source in enumerate([self.mod_handler.get_active_mod().get_audio_source(source_id) for source_id in file_ids]):
-            if audio_source.get_resource_id() != 0:
-                if with_seq:
-                    os.rename(os.path.join(output_folder, f"{audio_source.get_short_id()}.wav"), os.path.join(output_folder, f"s{index}_{audio_source.get_resource_id()}.wav"))
-                else:
-                    os.rename(os.path.join(output_folder, f"{audio_source.get_short_id()}.wav"), os.path.join(output_folder, f"{audio_source.get_resource_id()}.wav"))
-            elif with_seq:
-                os.rename(os.path.join(output_folder, f"{audio_source.get_short_id()}.wav"), os.path.join(output_folder, f"s{index}_{audio_source.get_short_id()}.wav"))
+    async def dump_as_wav_task(self, file_ids, output_folder, with_seq):
+        if self.dump_limit is None:
+            self.dump_limit = asyncio.Semaphore(max(1, (os.cpu_count() or 2) // 2))
+        async with self.dump_limit:
+            bank_filepath = os.path.join(output_folder, "temp.bnk")
+            self.mod_handler.get_active_mod().create_dummy_bank(file_ids, bank_filepath)
+            await self.mod_handler.get_active_mod().dump_from_bank_file(output_folder=output_folder, bank_filepath=bank_filepath)
+            os.remove(bank_filepath)
+        missing = 0
+        for index, source_id in enumerate(file_ids):
+            audio_source = self.mod_handler.get_active_mod().get_audio_source(source_id)
+            source_file = os.path.join(output_folder, f"{audio_source.get_short_id()}.wav")
+            if not os.path.exists(source_file):
+                missing += 1
+                continue
+            name = f"{audio_source.get_resource_id() or audio_source.get_short_id()}.wav"
+            if with_seq:
+                name = f"s{index}_{name}"
+            os.replace(source_file, os.path.join(output_folder, name))
+        if missing:
+            raise RuntimeError(f"{missing} of {len(file_ids)} sounds could not be converted.")
 
-        return task_id
-
-    @callback
-    def dump_as_wav_finished(self, task_id):
-        self.active_task_ids.remove(task_id)
-        
     def create_treeview_entry(self, entry, parent_item=""): #if HircEntry, add id of parent bank to the tags
         if entry is None: return
         if isinstance(entry, GameArchive):
@@ -3150,7 +2968,9 @@ class MainWindow:
                     if hierarchy_entry.hierarchy_type == HircType.MusicSegment:
                         segment_entry = self.create_treeview_entry(hierarchy_entry, bank_entry)
                         for track_id in hierarchy_entry.tracks:
-                            track = bank.hierarchy.entries[track_id]
+                            track = bank.hierarchy.entries.get(track_id)
+                            if track is None:
+                                continue
                             track_entry = self.create_treeview_entry(track, segment_entry)
                             for source in track.sources:
                                 if source.plugin_id == VORBIS:
@@ -3161,8 +2981,8 @@ class MainWindow:
                     elif hierarchy_entry.hierarchy_type == HircType.RandomSequenceContainer:
                         container_entry = self.create_treeview_entry(hierarchy_entry, bank_entry)
                         for playlist_item in hierarchy_entry.playListItems:
-                            sound = bank.hierarchy.entries[playlist_item.ulPlayID]
-                            if not sound.hierarchy_type == HircType.Sound:
+                            sound = bank.hierarchy.entries.get(playlist_item.ulPlayID)
+                            if sound is None or not sound.hierarchy_type == HircType.Sound:
                                 continue
                             if len(sound.sources) > 0 and sound.sources[0].plugin_id == VORBIS:
                                 sequence_sources.add(sound)
@@ -3221,7 +3041,7 @@ class MainWindow:
             match = search_text_var in string_entry.get_text().lower()
         else:
             s = self.treeview.item(item, option="text")
-            match = s.lower().startswith(search_text_var) or s.lower().endswith(search_text_var)
+            match = search_text_var in s.lower()
         children = self.treeview.get_children(item)
         if match: self.search_results.append(item)
         if len(children) > 0:
@@ -3307,10 +3127,15 @@ class MainWindow:
             self.task_manager.schedule(name=f"Loading Archive {os.path.basename(archive_file)}", callback=self.load_archive_task_finished, task=self.load_archive_task, archive_files=[archive_file])
     
     @task
-    def load_archive_task(self, archive_files: list[str] = []):
+    def load_archive_task(self, archive_files: list[str]):
         results = []
         for archive_file in archive_files:
-            results.append((self.mod_handler.get_active_mod().load_archive_file(archive_file=archive_file), archive_file))
+            mod = self.mod_handler.get_active_mod()
+            already_loaded = os.path.basename(archive_file) in mod.get_game_archives()
+            success = mod.load_archive_file(archive_file=archive_file)
+            if not success and not already_loaded:
+                raise ValueError(f"{os.path.basename(archive_file)} could not be found or is not a Helldivers 2 archive.")
+            results.append((success, archive_file))
         return results
     
     @callback
@@ -3450,19 +3275,14 @@ class MainWindow:
         output_folder = filedialog.askdirectory(title="Select folder to save files to")
         if not output_folder:
             return
-        task_id = self.generate_task_id()
-        self.active_task_ids.append(task_id)
-        task_folder = os.path.join(output_folder, f"dump_{task_id}")
-        os.mkdir(task_folder)
-        #1. queue tasks for creating each dummy bank
-        #2. schedule tasks to dump each dummy bank
+        task_folder = self.create_dump_folder(output_folder)
         for bank in self.mod_handler.get_active_mod().get_wwise_banks().values():
             bank_folder = os.path.join(task_folder, bank.dep.data.replace("\x00", "").split("/")[-1])
-            os.mkdir(bank_folder)
             file_ids = bank.get_content()
-            task_id = self.generate_task_id()
-            self.active_task_ids.append(task_id)
-            self.task_manager.schedule(name="Initializing File Dump", callback=None, task=self.dump_as_wav_setup_task, task_id=task_id, file_ids=file_ids, output_location=bank_folder, with_seq=False)
+            if not file_ids:
+                continue
+            os.makedirs(bank_folder, exist_ok=True)
+            self.dump_files_as_wav(file_ids, bank_folder)
         
     def play_audio(self, file_id: int, callback=None):
         audio = self.mod_handler.get_active_mod().get_audio_source(abs(file_id))
@@ -3523,6 +3343,8 @@ class MainWindow:
     @task
     def import_patch_task(self, archive_file: str = ""):
         new_archive = GameArchive.from_file(archive_file)
+        if new_archive is None:
+            raise ValueError(f"{os.path.basename(archive_file)} is not a patch file.")
         missing_soundbank_ids = [soundbank_id for soundbank_id in new_archive.get_wwise_banks().keys() if soundbank_id not in self.mod_handler.get_active_mod().get_wwise_banks()]
         return missing_soundbank_ids, new_archive, archive_file
     
@@ -3572,7 +3394,7 @@ class MainWindow:
             success = result[0]
             archive_file = result[1]
             if success:
-                archive = self.mod_handler.get_active_mod().get_game_archive(os.path.splitext(os.path.basename(archive_file))[0])
+                archive = self.mod_handler.get_active_mod().get_game_archive(os.path.basename(archive_file))
                 new_game_archives.append(archive)
         for archive in new_game_archives:
             if self.selected_view.get() == "SourceView":
@@ -3584,6 +3406,8 @@ class MainWindow:
 
     @callback
     def import_patch_finished(self, success):
+        if not success:
+            showerror(parent=self.root, title="Applying Patch", message="The patch could not be read. The details are in log.txt.")
         self.check_modified()
         self.show_info_window()
 
@@ -3615,179 +3439,90 @@ def wwise_setup(app_state, show_warnings=False):
                         message="Error creating Wwise project. Audio import restricted to .wem files only")
 
 
-if __name__ == "__main__":
+def load_names_database() -> db.FriendlyNameLookup | None:
+    """
+    An existing database is used right away and updated for the next start
+    """
+    def update(current_version):
+        try:
+            return updates.update_names(FRIENDLYNAMES_DB, current_version)
+        except Exception as e:
+            logger.warning(f"Unable to update the names database: {e}")
+            return False
+
+    if os.path.exists(FRIENDLYNAMES_DB):
+        try:
+            current_version = db.get_db_version(FRIENDLYNAMES_DB)
+            lookup = db.FriendlyNameLookup(FRIENDLYNAMES_DB)
+            threading.Thread(target=update, args=(current_version,), daemon=True).start()
+            return lookup
+        except Exception:
+            logger.exception("Failed to connect to audio archive database")
+    if update(-1):
+        return db.FriendlyNameLookup(FRIENDLYNAMES_DB)
+    return None
+
+def remove_old_updater_files():
+    for name in ["audio_modder_old.exe", "audio_modder_old", "updater.exe", "updater"]:
+        try:
+            os.remove(os.path.join(DIR, name))
+        except OSError:
+            pass
+
+def main():
+    global GAME_FILE_LOCATION, language
+
     logger.setLevel(logging.INFO)
     random.seed()
-    app_state: cfg.Config | None = cfg.load_config()
-    if app_state == None:
-        exit(1)
+    # The dialogs that are shown before the main window need a hidden root
+    hidden_root = Tk()
+    hidden_root.withdraw()
+
+    app_state = cfg.load_config()
 
     if os.path.exists(env.WWISE_CLI) and not os.path.exists(app_state.wwise_path):
         app_state.wwise_path = env.WWISE_CLI
 
     GAME_FILE_LOCATION = app_state.game_data_path
-    try:
-        if os.path.exists("audio_modder_old.exe"):
-            os.remove("audio_modder_old.exe")
-        if os.path.exists("audio_modder_old"):
-            os.remove("audio_modder_old")
-    except:
-        pass
-    
-    try:
-        if os.path.exists("updater.exe"):
-            os.remove("updater.exe")
-        if os.path.exists("updater"):
-            os.remove("updater")
-    except:
-        pass
+    remove_old_updater_files()
 
     try:
-        if not os.path.exists(CACHE):
-            os.mkdir(CACHE, mode=0o777)
-        if not os.path.exists(TMP):
-            os.mkdir(TMP, mode=0o777)
-    except Exception as e:
-        showerror("Error when initiating application", 
-                    "Failed to create application caching space")
-        exit(1)
-        
+        os.makedirs(CACHE, exist_ok=True)
+        os.makedirs(TMP, exist_ok=True)
+    except OSError as e:
+        showerror("Error when initiating application",
+                  f"Failed to create a folder for temporary files:\n{e}\n\n"
+                  "Move the tool to a folder you can write to, such as your Documents folder.")
+        sys.exit(1)
+
     if not os.path.exists(VGMSTREAM):
-        logger.error("Cannot find vgmstream distribution! " \
-                     f"Ensure the {os.path.dirname(VGMSTREAM)} folder is " \
-                     "in the same folder as the executable")
-        showwarning(title="Missing Plugin", message="Cannot find vgmstream distribution! " \
-                    "Audio playback is disabled.")
+        logger.error(f"Cannot find vgmstream at {VGMSTREAM}")
+        showwarning(title="Missing Plugin", message="Cannot find vgmstream distribution! "
+                    f"Audio playback is disabled. Ensure the {os.path.basename(os.path.dirname(VGMSTREAM))} folder is next to the program.")
 
     wwise_setup(app_state, show_warnings=True)
 
-    lookup_store: db.FriendlyNameLookup | None = None
-    
     if not os.path.exists(GAME_FILE_LOCATION):
-        showwarning(title="Missing Game Data", message="No folder selected for Helldivers data folder." \
+        showwarning(title="Missing Game Data", message="No folder selected for Helldivers data folder."
             " Audio archive search is disabled.")
-    try:
-        if os.path.exists(FRIENDLYNAMES_DB):
-            current_version = db.get_db_version(FRIENDLYNAMES_DB)
-        else:
-            current_version = -1
-        r = requests.get("https://api.github.com/repos/raidingforpants/helldivers_audio_db/releases/latest")
-        if r.status_code != 200:
-            raise Exception("Error fetching latest database")
-        data = r.json()
-        download_url = data["assets"][0]["browser_download_url"]
-        latest_version = int(float(data["tag_name"].replace("v", "")))
-        if current_version < latest_version:
-            r = requests.get(download_url)
-            if r.status_code != 200:
-                raise Exception("Error fetching latest database")
-            with open(FRIENDLYNAMES_DB, "wb") as f:
-                for chunk in r.iter_content(chunk_size=8192):
-                    f.write(chunk)
-    except Exception as e:
-        print(e)
-        
-    try:
-        if not (getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS')):
-            raise Exception("Automatic updates not supported for python script")
-        r = requests.get("https://api.github.com/repos/raidingforpants/hd2-audio-modder/releases/latest")
-        if r.status_code != 200:
-            raise Exception("Error fetching update info")
-        data = r.json()
-        if SYSTEM == "Darwin":
-            download_url = data["assets"][1]["browser_download_url"]
-            updater = "updater"
-        elif SYSTEM == "Windows":
-            download_url = data["assets"][2]["browser_download_url"]
-            updater = "updater.exe"
-        elif SYSTEM == "Linux":
-            download_url = data["assets"][0]["browser_download_url"]
-            updater = "updater"
-        latest_version = [int(i) for i in data["tag_name"].replace("v", "").split(".")]
-        current_version = [int(i) for i in VERSION.split(".")]
-        while len(latest_version) < 3:
-            latest_version.append(0)
-        update_available = False
-        if latest_version[0] > current_version[0]:
-            update_available = True
-        elif latest_version[0] == current_version[0] and latest_version[1] > current_version[1]:
-            update_available = True
-        elif latest_version[0] == current_version[0] and latest_version[1] == current_version[1] and latest_version[2] > current_version[2]:
-            update_available = True
-        if update_available:
-            response = askyesnocancel(title="Update", message=f"A new version is available ({data['tag_name'].replace('v', '')}). Would you like to install it?")
-            if response:
-                if platform.system() in ["Darwin", "Linux"]:
-                    filename = "audio_modder"
-                    temp_filename = "audio_modder_temp"
-                    os.rename("audio_modder", "audio_modder_old")
-                elif platform.system() == "Windows":
-                    filename = "audio_modder.exe"
-                    temp_filename = "audio_modder_temp.exe"
-                    os.rename("audio_modder.exe", "audio_modder_old.exe")
-                zipfilename = download_url.split("/")[-1]
-                try:
-                    r = requests.get(download_url)
-                    if r.status_code != 200:
-                        showwarning(title="Error", message="Error fetching update")
-                    else:
-                        with open(zipfilename, "wb") as f:
-                            for chunk in r.iter_content(chunk_size=8192):
-                                f.write(chunk)
-                        z = zipfile.ZipFile(zipfilename)
-                        with z.open(filename, "r") as f:
-                            with open(temp_filename, "wb") as f2:
-                                f2.write(f.read())
-                        z.close()
-                        os.remove(zipfilename)
-                        tkinter.messagebox.showinfo(title="Success", message="The audio modding tool has been updated and will now restart.")
-                        a = subprocess.Popen(
-                            [
-                                os.path.abspath(temp_filename)
-                            ],
-                            creationflags=subprocess.DETACHED_PROCESS
-                        )
-                        sys.exit()
-                except Exception as e:
-                    print(e)
-                    if platform.system() in ["Darwin", "Linux"]:
-                        os.rename("audio_modder_old", "audio_modder")
-                    elif platform.system() == "Windows":
-                        os.rename("audio_modder_old.exe", "audio_modder.exe")
-    except Exception as e:
-        print(e)
 
-    if os.path.exists(FRIENDLYNAMES_DB):
-        try:
-            lookup_store = db.FriendlyNameLookup(FRIENDLYNAMES_DB)
-        except Exception as err:
-            logger.error("Failed to connect to audio archive database", 
-                         stack_info=True)
-            lookup_store = None
-    else:
-        lookup_store = None
-        
-    try:
-        if os.path.basename(sys.executable) == "audio_modder_temp.exe":
-            os.rename("audio_modder_temp.exe", "audio_modder.exe")
-        if os.path.basename(sys.executable) == "audio_modder_temp":
-            os.rename("audio_modder_temp", "audio_modder")
-    except:
-        pass
-    
+    lookup_store = load_names_database()
+
     try:
         slim_init(app_state.game_data_path)
-    except FileNotFoundError:
-        logger.warning("Unable to initialize slim decompression module; game data path may be invalid")
-        
+    except Exception:
+        logger.exception("Unable to initialize slim decompression module; game data path may be invalid")
+
+    hidden_root.destroy()
     language = language_lookup("English (US)")
-    window = MainWindow(app_state, lookup_store)
-    
+    MainWindow(app_state, lookup_store)
+
     SoundHandler.get_instance().kill_sound()
     app_state.save_config()
+    shutil.rmtree(CACHE, ignore_errors=True)
 
-    if os.path.exists(CACHE):
-        shutil.rmtree(CACHE)
-        
-    if os.path.exists(TMP):
-        shutil.rmtree(TMP)
+
+GAME_FILE_LOCATION = ""
+
+if __name__ == "__main__":
+    main()

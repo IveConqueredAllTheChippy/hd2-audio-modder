@@ -19,8 +19,9 @@ def config_sqlite_conn(db_path: str):
 def get_db_version(db_path: str):
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
-    result = cursor.execute("PRAGMA user_version")
-    return result.fetchone()[0]
+    version = cursor.execute("PRAGMA user_version").fetchone()[0]
+    conn.close()
+    return version
 
 class HelldiverAudioArchiveName:
 
@@ -71,9 +72,13 @@ class LookupResult:
 class FriendlyNameLookup:
     
     def __init__(self, name_db_path: str = ""):
-        self.conn = sqlite3.connect(name_db_path)
-        if self.conn != None:
-            self.cursor = self.conn.cursor()
+        # Work on a copy in memory, so the file can be replaced by an update and
+        # background tasks can look up names too
+        self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        source = sqlite3.connect(name_db_path)
+        source.backup(self.conn)
+        source.close()
+        self.cursor = self.conn.cursor()
             
     def lookup_soundbank(self, key: str):
         key = str(key)

@@ -32,7 +32,7 @@ def generate_file_tree(path) -> INode | None:
             curr.nodes.append(inode)
         for filename in sorted(filenames, key=alphanum_key):
             _, ext = os.path.splitext(filename)
-            if ext in SUPPORTED_AUDIO_TYPES or "patch" in ext:
+            if ext.lower() in SUPPORTED_AUDIO_TYPES or "patch" in ext:
                 curr.nodes.append(INode(
                     False, os.path.join(dirpath, filename), filename))
                 
