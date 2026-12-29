@@ -17,3 +17,5 @@ __pycache__/
 **/database*
 config.json
 friendlynames.db
+/wem-encoder/
+third_party/wem-encoder/build/

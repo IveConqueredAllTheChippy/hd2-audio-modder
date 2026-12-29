@@ -26,6 +26,8 @@ from wwise_hierarchy_154 import WwiseHierarchy_154
 from wwise_hierarchy_140 import WwiseHierarchy_140
 from slim import load_package
 
+import wem_encoder
+from audio_clip import AudioClip, read_wem_info
 from log import logger
 
 class VideoSource:
@@ -2305,6 +2307,40 @@ class Mod:
     def get_video(self, video_id: int):
         return self.get_video_sources()[video_id]
 
+    def set_sound(self, wem: bytes | bytearray, targets: list[int], set_duration=True):
+        """
+        Replace audio sources by a Wwise Vorbis file. Music segments and tracks
+        also store the length, which is updated to the new one.
+        """
+        info = read_wem_info(wem)
+        missing = []
+        for target in targets:
+            try:
+                audio = self.get_audio_source(target)
+            except KeyError:
+                missing.append(target)
+                continue
+            audio.set_data(bytearray(wem))
+            if not set_duration or info is None:
+                continue
+            len_ms = info.duration*1000
+            for item in audio.parents:
+                if not isinstance(item, (wwise_hierarchy_140.MusicTrack, wwise_hierarchy_154.MusicTrack)):
+                    continue
+                if item.parent is not None:
+                    item.parent.set_data(duration=len_ms, entry_marker=0, exit_marker=len_ms)
+                tracks = copy.deepcopy(item.track_info)
+                for t in tracks:
+                    if t.source_id == audio.get_short_id():
+                        t.begin_trim_offset = 0
+                        t.end_trim_offset = 0
+                        t.source_duration = len_ms
+                        t.play_at = 0
+                        break
+                item.set_data(track_info=tracks)
+        if missing:
+            raise KeyError(f"no sound with ID {', '.join(str(target) for target in missing)} is loaded")
+
     def import_wems(self, wems: dict[str, list[int]] | None = None, set_duration=True): 
         """
         @exception
@@ -2324,48 +2360,21 @@ class Mod:
         for filepath, targets in wems.items():
             if not os.path.exists(filepath) or not os.path.isfile(filepath):
                 continue
-            have_length = True
             with open(filepath, 'rb') as f:
                 audio_data = bytearray(f.read())
                 if audio_data[20:22] != b"\xFF\xFF":
                     wrong_file_format = True
                     logger.warning(f"File {filepath} was the incorrect audio format!")
                     continue
-            if set_duration:
-                try:
-                    sample_rate = float(int.from_bytes(audio_data[24:28], byteorder="little"))
-                    total_samples = float(int.from_bytes(audio_data[44:48], byteorder="little"))
-                    len_ms = total_samples * 1000 / sample_rate
-                except Exception as e:
-                    logger.warning(f"Failed to get duration info for {filepath}!")
-                    have_length = False
-                    length_import_failed = True
-            for target in targets:
-                try:
-                    audio: AudioSource | None = self.get_audio_source(target)
-                    if audio:
-                        audio.set_data(audio_data)
-                        if have_length:
-                            # find music segment for Audio Source
-                            for item in audio.parents:
-                                if isinstance(item, (wwise_hierarchy_140.MusicTrack, wwise_hierarchy_154.MusicTrack)):
-                                    if item.parent == None:
-                                        logger.warning(f"Music track {item.hierarchy_id} does not have a parent!")
-                                        length_import_failed = True
-                                        continue
-                                    item.parent.set_data(duration=len_ms, entry_marker=0, exit_marker=len_ms)
-                                    tracks = copy.deepcopy(item.track_info)
-                                    for t in tracks:
-                                        if t.source_id == audio.get_short_id():
-                                            t.begin_trim_offset = 0
-                                            t.end_trim_offset = 0
-                                            t.source_duration = len_ms
-                                            t.play_at = 0
-                                            break
-                                    item.set_data(track_info=tracks)
-                except KeyError:
-                    unable_to_find_audio = True
-                    logger.warning(f"Unable to find target audio source {target}")
+            info = read_wem_info(audio_data)
+            if set_duration and info is None:
+                logger.warning(f"Failed to get duration info for {filepath}!")
+                length_import_failed = True
+            try:
+                self.set_sound(audio_data, targets, set_duration)
+            except KeyError as e:
+                unable_to_find_audio = True
+                logger.warning(f"Unable to find target audio source: {e}")
 
         error_message = ""
                                 
@@ -2469,46 +2478,56 @@ class Mod:
         if missing:
             raise RuntimeError("Wwise could not convert: " + ", ".join(os.path.basename(f) for f in missing) + ".")
             
-    def import_files(self, file_dict: dict[str, list[int]]):
-        patches = [file for file in file_dict.keys() if "patch" in os.path.splitext(file)[1]]
-        wems = {file: targets for file, targets in file_dict.items() if os.path.splitext(file)[1].lower() == ".wem"}
-        wavs = {file: targets for file, targets in file_dict.items() if os.path.splitext(file)[1].lower() == ".wav"}
-        
-        # check other file extensions and call vgmstream to convert to wav, then add to wavs dict
-        filetypes = list(SUPPORTED_AUDIO_TYPES)
-        filetypes.remove(".wav")
-        filetypes.remove(".wem")
-        others = {file: targets for file, targets in file_dict.items() if os.path.splitext(file)[1].lower() in filetypes}
+    def import_files(self, file_dict: dict[str, list[int]], use_wwise: bool = False, match_volume: bool = False):
+        """
+        Import any supported kind of file. Every file is a new version of the
+        audio sources it is mapped to.
 
-        # move invalid wems to the "other audio formats" list
-        if os.path.exists(env.WWISE_CLI):
-            for wem in list(wems.keys()):
-                with open(wem, 'rb') as f:
-                    audio_data = bytearray(f.read(24))
-                    if audio_data[20:22] != b"\xFF\xFF": # invalid wem
-                        # add wem to "others"
-                        others[wem] = wems[wem]
-                        del wems[wem]
+        use_wwise: convert with an installed Wwise instead of the built in encoder
+        match_volume: make the sounds as loud as the ones they replace
+        """
+        wems: dict[str, list[int]] = {}
+        sounds: dict[str, list[int]] = {}
+        failed: list[str] = []
 
-        temp_files = []
-        failed = []
-        try:
-            for index, file in enumerate(others):
-                temp_file = os.path.join(TMP, f"decoded_{index}.wav")
-                process = subprocess.run([VGMSTREAM, "-o", temp_file, file], stdout=subprocess.DEVNULL)
-                if process.returncode != 0:
-                    failed.append(file)
-                    continue
-                wavs[temp_file] = others[file]
-                temp_files.append(temp_file)
-            
-            for patch in patches:
-                if not self.import_patch(patch_file=patch):
-                    failed.append(patch)
-            if len(wems) > 0:
+        for file, targets in file_dict.items():
+            extension = os.path.splitext(file)[1].lower()
+            if "patch" in extension:
+                if not self.import_patch(patch_file=file):
+                    failed.append(f"{os.path.basename(file)}: not a readable patch")
+            elif extension == ".wem" and not match_volume and self._is_vorbis_wem(file):
+                wems[file] = targets
+            elif extension in SUPPORTED_AUDIO_TYPES:
+                sounds[file] = targets
+
+        if wems:
+            try:
                 self.import_wems(wems)
-            if len(wavs) > 0:
-                self.import_wavs(wavs)
+            except RuntimeError as e:
+                failed.append(str(e))
+
+        temp_files: dict[str, list[int]] = {}
+        try:
+            for file, targets in sounds.items():
+                try:
+                    clip = AudioClip.decode(file)
+                    if match_volume:
+                        versions = [(clip.match_loudness(self.get_original_clip(target).loudness()), [target]) for target in targets]
+                    else:
+                        versions = [(clip, targets)]
+                    for version, version_targets in versions:
+                        if use_wwise:
+                            temp_file = os.path.join(TMP, f"import_source_{len(temp_files)}.wav")
+                            version.to_wav(temp_file)
+                            temp_files[temp_file] = version_targets
+                        else:
+                            self.set_sound(wem_encoder.encode_wem(version), version_targets)
+                except (ValueError, KeyError, OSError) as e:
+                    logger.exception(f"Unable to import {file}")
+                    reason = e.args[0] if isinstance(e, KeyError) else e
+                    failed.append(f"{os.path.basename(file)}: {reason}")
+            if temp_files:
+                self.import_wavs(temp_files)
         finally:
             for file in temp_files:
                 try:
@@ -2517,8 +2536,17 @@ class Mod:
                     logger.error(err)
 
         if failed:
-            raise RuntimeError("Unable to read: " + ", ".join(os.path.basename(f) for f in failed) + ".")
-        
+            raise RuntimeError("Some files could not be imported.\n" + "\n".join(failed[:10]))
+
+    @staticmethod
+    def _is_vorbis_wem(path: str) -> bool:
+        with open(path, "rb") as f:
+            return read_wem_info(f.read(128)) is not None
+
+    def get_original_clip(self, audio_id: int) -> AudioClip:
+        audio = self.get_audio_source(audio_id)
+        return AudioClip.decode(audio.data_old if audio.modified and audio.data_old != b"" else audio.get_data())
+
 class ModHandler:
     
     handler_instance: Union['ModHandler', None] = None

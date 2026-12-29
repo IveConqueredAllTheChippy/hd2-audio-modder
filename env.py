@@ -2,6 +2,7 @@ import os
 import pathlib
 import platform
 import posixpath
+import subprocess
 import sys
 
 import fileutil
@@ -26,6 +27,9 @@ DEFAULT_WWISE_PROJECT = posixpath.join(
     DIR, "AudioConversionTemplate/AudioConversionTemplate.wproj")
 
 SYSTEM = platform.system()
+
+# Keeps command line tools from opening a console window
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 FFMPEG = ""
 VGMSTREAM = ""
