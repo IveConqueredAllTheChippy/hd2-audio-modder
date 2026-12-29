@@ -13,8 +13,8 @@ with a sound editor inside, a new look, and no need for Wwise or Audacity.
 5. Click **Replace** to use your own file, or **Edit** to change the sound.
 6. Click **Export mod**, and add the zip in your mod manager (Arsenal or HD2 Mod Manager).
 
-The files of the game itself are never changed. To go on with a mod later, unpack its zip and
-open the `.patch_0` file with **Open a mod**.
+The files of the game itself are never changed. To go on with a mod later, open its
+zip with **Open a mod**.
 
 ## What it can do
 

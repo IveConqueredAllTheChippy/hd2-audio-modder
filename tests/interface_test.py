@@ -105,6 +105,27 @@ class TestPackage(FolderTest):
         mod_package.write_package(self.mod(), self.path("mod.zip"), "Other name")
         self.assertEqual(mod_package.read_manifest(self.path("mod.zip"))["Guid"], manifest["Guid"])
 
+    def test_unpack(self):
+        mod_package.write_package(self.mod(), self.path("mod.zip"), "Mod")
+        patches = mod_package.list_patches(self.path("mod.zip"))
+        self.assertEqual(patches, ["9ba626afa44a3aa3.patch_0"])
+        patch = mod_package.unpack_patch(self.path("mod.zip"), patches[0], self.path("cache"))
+        self.assertEqual(sorted(os.listdir(os.path.dirname(patch))), ["9ba626afa44a3aa3.patch_0", "9ba626afa44a3aa3.patch_0.stream"])
+        with zipfile.ZipFile(self.path("evil.zip"), "w") as package:
+            package.writestr("../../a.patch_0", b"data")
+        self.assertTrue(mod_package.unpack_patch(self.path("evil.zip"), "../../a.patch_0", self.path("cache")).startswith(self.path("cache")))
+        with zipfile.ZipFile(self.path("two.zip"), "w") as package:
+            package.writestr("A/a.patch_0", b"data")
+            package.writestr("B/a.patch_0", b"data")
+        with open(self.path("bad.zip"), "wb") as f:
+            f.write(b"no zip")
+        self.assertEqual(mod_package.list_patches(self.path("two.zip")), ["A/a.patch_0", "B/a.patch_0"])
+        with zipfile.ZipFile(self.path("empty.zip"), "w") as package:
+            package.writestr("readme.txt", b"data")
+        for name in ("empty.zip", "bad.zip"):
+            with self.assertRaises(ValueError):
+                mod_package.list_patches(self.path(name))
+
     def test_nothing_changed(self):
         with self.assertRaises(ValueError):
             mod_package.write_package(self.mod(modified=False), self.path("mod.zip"), "Mod")

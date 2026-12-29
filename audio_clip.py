@@ -68,30 +68,55 @@ class AudioClip:
 
     @classmethod
     def from_wav(cls, path: str) -> "AudioClip":
-        with wave.open(path, "rb") as f:
-            width, channels = f.getsampwidth(), f.getnchannels()
-            data = f.readframes(f.getnframes())
-            sample_rate = f.getframerate()
-        frames = len(data) // (width*channels)
-        data = data[:frames*width*channels]
-        if width == 1: # unsigned
-            values = np.frombuffer(data, np.uint8).astype(np.float32) - 128
-        elif width == 2:
-            values = np.frombuffer(data, "<i2").astype(np.float32)
+        """
+        PCM and float files with any number of bits. The wave module can't read all of these.
+        """
+        with open(path, "rb") as f:
+            data = f.read()
+        if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+            raise ValueError(f"{os.path.basename(path)} is not a wav file.")
+        fmt, body, position = b"", None, 12
+        while position + 8 <= len(data) and body is None:
+            size, = struct.unpack_from("<I", data, position + 4)
+            if data[position:position+4] == b"fmt ":
+                fmt = data[position+8:position+8+size]
+            elif data[position:position+4] == b"data":
+                body = memoryview(data)[position+8:position+8+size]
+            position += 8 + size + size%2
+        if len(fmt) < 16 or body is None:
+            raise ValueError(f"{os.path.basename(path)} is damaged.")
+        kind, channels, sample_rate, _, _, bits = struct.unpack_from("<HHIIHH", fmt)
+        if kind == 0xFFFE and len(fmt) >= 26:
+            kind, = struct.unpack_from("<H", fmt, 24)
+        width = bits//8
+        if not channels or not sample_rate or (kind, width) not in ((1, 1), (1, 2), (1, 3), (1, 4), (3, 4), (3, 8)):
+            raise ValueError(f"{os.path.basename(path)} has an unknown format.")
+        frames = len(body) // (width*channels)
+        body = body[:frames*width*channels]
+        if kind == 3:
+            values = np.nan_to_num(np.frombuffer(body, "<f4" if width == 4 else "<f8").astype(np.float32))
+        elif width == 1: # unsigned
+            values = np.frombuffer(body, np.uint8).astype(np.float32) - 128
         elif width == 3:
-            raw = np.frombuffer(data, np.uint8).reshape(-1, 3)
+            raw = np.frombuffer(body, np.uint8).reshape(-1, 3)
             padded = np.zeros((len(raw), 4), np.uint8)
             padded[:, 1:] = raw
             values = (padded.view("<i4")[:, 0] >> 8).astype(np.float32)
         else:
-            values = np.frombuffer(data, "<i4").astype(np.float32)
-        return cls(values.reshape(frames, channels) / SAMPLE_WIDTH_SCALE[width], sample_rate)
+            values = np.frombuffer(body, "<i2" if width == 2 else "<i4").astype(np.float32)
+        scale = 1.0 if kind == 3 else SAMPLE_WIDTH_SCALE[width]
+        return cls(values.reshape(frames, channels) / scale, sample_rate)
 
     @classmethod
     def decode(cls, source: str | bytes | bytearray, extension: str = ".wem") -> "AudioClip":
         """
-        Decode a file, or the contents of one, with vgmstream
+        Decode a file, or the contents of one. Everything but normal wav files needs vgmstream.
         """
+        if isinstance(source, str):
+            try:
+                return cls.from_wav(source)
+            except ValueError:
+                pass # another kind of file, whatever its name says
         temp_name = os.path.join(env.TMP, f"decode_{uuid.uuid4().hex}")
         temp_source, temp_wav = temp_name + extension, temp_name + "_out.wav"
         try:
@@ -105,7 +130,7 @@ class AudioClip:
                                      stderr=subprocess.DEVNULL, creationflags=env.NO_WINDOW)
             if process.returncode != 0 or not os.path.exists(temp_wav):
                 name = os.path.basename(source) if isinstance(source, str) else "This sound"
-                raise ValueError(f"{name} could not be decoded.")
+                raise ValueError(f"{name} could not be decoded. If it plays in other programs, save it as .wav or .mp3 there first.")
             return cls.from_wav(temp_wav)
         finally:
             for path in (temp_source, temp_wav):

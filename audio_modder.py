@@ -587,6 +587,8 @@ class ExportWindow:
         self.root.bind("<Escape>", lambda event: self.root.destroy())
         name_entry.bind("<Return>", lambda event: self.export())
         name_entry.focus_set()
+        self.root.wait_visibility()
+        self.root.grab_set() # one at a time
 
     def choose_icon(self):
         path = askopenfilename(parent=self.root, title="Choose a picture", filetypes=[("Pictures", " ".join(f"*{extension}" for extension in mod_package.ICON_TYPES))])
@@ -602,6 +604,43 @@ class ExportWindow:
         details = {"name": name, "description": self.description.get("1.0", "end").strip(), "icon": self.icon}
         self.root.destroy()
         self.callback(details)
+
+class ChoiceWindow:
+
+    def __init__(self, parent, title: str, message: str, choices: list[str]):
+        self.choice: int | None = None
+        self.root = Toplevel(parent)
+        self.root.title(title)
+        self.root.transient(parent)
+        frame = ttk.Frame(self.root)
+        frame.pack(fill="both", expand=True, padx=16, pady=16)
+        ttk.Label(frame, text=message).pack(anchor="w", pady=(0, 8))
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", pady=(12, 0))
+        ttk.Button(buttons, text="Open", style="Accent.TButton", command=self.choose).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=self.root.destroy).pack(side="right", padx=6)
+        self.list = tkinter.Listbox(frame, width=80, height=min(20, len(choices)), borderwidth=0, highlightthickness=1, activestyle="none")
+        scroll_bar = ttk.Scrollbar(frame, orient=VERTICAL, command=self.list.yview)
+        self.list.configure(yscrollcommand=scroll_bar.set)
+        scroll_bar.pack(side="right", fill="y")
+        self.list.pack(side="left", fill="both", expand=True)
+        self.list.insert("end", *choices)
+        self.list.selection_set(0)
+        self.list.bind("<Double-Button-1>", self.choose)
+        self.root.bind("<Return>", self.choose)
+        self.root.bind("<Escape>", lambda event: self.root.destroy())
+        self.list.focus_set()
+
+    def choose(self, event=None):
+        if self.list.curselection():
+            self.choice = self.list.curselection()[0]
+            self.root.destroy()
+
+    def show(self) -> int | None:
+        self.root.wait_visibility()
+        self.root.grab_set()
+        self.root.wait_window()
+        return self.choice
 
 class PopupWindow:
     def __init__(self, message, title="Missing Data!"):
@@ -1656,6 +1695,7 @@ class MainWindow:
         ttk.Label(open_box, text="1. Find a weapon, vehicle, voice...").pack(anchor="w")
         self.archive_box = Frame(open_box)
         self.archive_box.pack(anchor="w", pady=(2, 0))
+        self.no_game_button = None
         if os.path.exists(GAME_FILE_LOCATION):
             self.init_archive_search_bar()
         else:
@@ -1690,7 +1730,7 @@ class MainWindow:
         ttk.Label(import_box, text="").pack()
         import_button = ttk.Button(import_box, text="Open a mod...", command=self.import_patch)
         import_button.pack(pady=(2, 0))
-        Tooltip(import_button, "Continue with a mod that was made before: choose its .patch_0 file")
+        Tooltip(import_button, "Continue with a mod that was made before: choose its .zip or .patch_0 file")
 
         self.window = PanedWindow(self.root, orient=HORIZONTAL, borderwidth=0)
         self.window.config(sashwidth=6, sashrelief="flat", opaqueresize=False)
@@ -1714,7 +1754,7 @@ class MainWindow:
         self.treeview.pack(side="right", padx=(8, 0), pady=8, fill="both", expand=True)
         self.treeview.heading("#0", text="Sound")
         self.treeview.column("#0", width=380)
-        self.treeview.column("type", width=120, stretch=False)
+        self.treeview.column("type", width=135, stretch=False)
         self.treeview.heading("type", text="Type")
         self.treeview.column("length", width=80, stretch=False, anchor="e")
         self.treeview.heading("length", text="Length")
@@ -1779,11 +1819,10 @@ class MainWindow:
 
         self.load_archive_menu = Menu(self.menu, tearoff=0)
         self.tools_menu = Menu(self.menu, tearoff=0)
-        if os.path.exists(GAME_FILE_LOCATION):
-            self.load_archive_menu.add_command(
-                label="From HD2 Data Folder", accelerator="Ctrl+O",
-                command=lambda: self.load_archive(initialdir=self.app_state.game_data_path)
-            )
+        self.load_archive_menu.add_command(
+            label="From HD2 Data Folder", accelerator="Ctrl+O",
+            command=lambda: self.load_archive(initialdir=self.app_state.game_data_path)
+        )
         self.load_archive_menu.add_command(
             label="From File Explorer",
             command=self.load_archive
@@ -1798,7 +1837,7 @@ class MainWindow:
 
         self.import_menu = Menu(self.menu, tearoff=0)
         self.import_menu.add_command(
-            label="Mod (.patch_0 file)",
+            label="Mod (.zip or .patch_0)",
             command=self.import_patch
         )
         self.import_menu.add_command(
@@ -1847,7 +1886,7 @@ class MainWindow:
         self.dump_menu.add_command(label="Dump all as .wem", command=self.dump_all_as_wem)
 
         self.tools_menu.add_command(label="Batch Migrate Patch Files", command=self.batch_migrate_patch)
-        if self.name_lookup is not None and os.path.exists(self.app_state.game_data_path):
+        if self.name_lookup is not None:
             self.tools_menu.add_command(label="Combine Mods", command=self.combine_mods)
         
         self.menu.add_cascade(label="File", menu=self.file_menu)
@@ -1952,7 +1991,8 @@ class MainWindow:
             self.create_hierarchy_view()
 
     def on_ctrl_a(self, event):
-        self.archive_search.focus_set()
+        if not isinstance(event.widget, (tkinter.Entry, tkinter.Text)) and hasattr(self, "archive_search"):
+            self.archive_search.focus_set()
 
     def on_ctrl_o(self, event):
         self.load_archive(initialdir=self.app_state.game_data_path)
@@ -2019,6 +2059,7 @@ class MainWindow:
         self.options_window = None
         self.set_ui_scale()
         self.set_theme()
+        self.game_folder_changed()
         
     def combine_mods(self):
         if not os.path.exists(self.app_state.game_data_path):
@@ -2221,7 +2262,8 @@ class MainWindow:
             dropped_files = event.widget.tk.splitlist(event.data)
             for file in dropped_files:
                 import_files.extend(list_files_recursive(file))
-            patch_files = [file for file in import_files if ".patch_" in os.path.basename(file)]
+            patch_files = [file for file in import_files if (".patch_" in os.path.basename(file) and not file.endswith((".stream", ".gpu_resources")))
+                           or file.lower().endswith(".zip")]
             for file in patch_files:
                 self.import_patch(file)
             audio_files = [file for file in import_files if os.path.splitext(file)[1].lower() in SUPPORTED_AUDIO_TYPES]
@@ -2264,8 +2306,9 @@ class MainWindow:
                     targets = [int(self.treeview.item(event.widget.identify_row(event.y_root - self.treeview.winfo_rooty()), option='tags')[0])]
                 file_dict = {import_files[0]: targets}
             else:
-                file_dict = {file: [parse_filename(os.path.basename(file))] for file in import_files if parse_filename(os.path.basename(file)) != 0}
-            self.import_files(file_dict)
+                file_dict = self.match_files_to_ids(import_files)
+            if file_dict:
+                self.import_files(file_dict)
 
     def drop_add_to_workspace(self, event):
         if self.drag_source_widget is not self.workspace and event.data:
@@ -2579,14 +2622,26 @@ class MainWindow:
         files = filedialog.askopenfilenames(title="Choose files to import", filetypes=AUDIO_FILE_TYPES)
         if not files:
             return
-        file_dict = {file: [parse_filename(os.path.basename(file))] for file in files if parse_filename(os.path.basename(file))}
-        skipped = [os.path.basename(file) for file in files if file not in file_dict]
+        file_dict = self.match_files_to_ids(files)
+        if file_dict:
+            self.import_files(file_dict)
+
+    def match_files_to_ids(self, files) -> dict[str, list[int]]:
+        """
+        Files named after the ID of a sound. Tells the user about the other ones.
+        """
+        file_dict = {}
+        skipped = []
+        for file in files:
+            sound_id = parse_filename(os.path.basename(file))
+            if sound_id:
+                file_dict[file] = [sound_id]
+            else:
+                skipped.append(os.path.basename(file))
         if skipped:
-            showwarning(parent=self.root, title="Import", message="These files don't start with the ID of a sound, so there is nothing to replace. "
-                        "Right click a sound and choose \"Replace\" to use them.\n\n" + "\n".join(skipped[:10]))
-        if not file_dict:
-            return
-        self.import_files(file_dict)
+            showwarning(parent=self.root, title="Import", message="The names of these files don't start with the ID of a sound, so it isn't clear what they are for. "
+                        "Drop one file on the sound it should replace, or select sounds, right click and choose \"Replace\".\n\n" + "\n".join(skipped[:10]))
+        return file_dict
         
     def import_files(self, file_dict):
         # separate out video files and patch files
@@ -2706,6 +2761,9 @@ class MainWindow:
             self.create_hierarchy_view()
 
     def treeview_on_right_click(self, event):
+        clicked = self.treeview.identify_row(event.y)
+        if clicked and clicked not in self.treeview.selection():
+            self.treeview.selection_set(clicked)
         try:
             self.right_click_menu.delete(0, "end")
 
@@ -3055,6 +3113,7 @@ class MainWindow:
             
     def create_hierarchy_view(self, new_game_archive=None):
         self.show_hidden_items()
+        self.only_changed.set(False)
         self.clear_search()
         self.ui_queue.call(self.update_help)
         sequence_sources = set()
@@ -3113,6 +3172,7 @@ class MainWindow:
                 
     def create_source_view(self, new_game_archive=None):
         self.show_hidden_items()
+        self.only_changed.set(False)
         self.clear_search()
         self.ui_queue.call(self.update_help)
         existing_sources = set()
@@ -3230,7 +3290,7 @@ class MainWindow:
             return
         if os.path.splitext(archive_file)[1] in (".stream", ".gpu_resources"):
             archive_file = os.path.splitext(archive_file)[0]
-        if "patch" in os.path.splitext(archive_file)[1]:
+        if "patch" in os.path.splitext(archive_file)[1] or archive_file.lower().endswith(".zip"):
             self.import_patch(archive_file)
         else:
             self.task_manager.schedule(name=f"Loading Archive {os.path.basename(archive_file)}", callback=self.load_archive_task_finished, task=self.load_archive_task, archive_files=[archive_file])
@@ -3476,18 +3536,26 @@ class MainWindow:
         self.app_state.match_volume = self.match_volume.get()
 
     def choose_game_folder(self):
-        global GAME_FILE_LOCATION
         path = cfg.select_game_data_path(self.root)
-        if not path:
+        if path:
+            self.app_state.game_data_path = path
+            self.game_folder_changed()
+
+    def game_folder_changed(self):
+        global GAME_FILE_LOCATION
+        path = self.app_state.game_data_path
+        if path == GAME_FILE_LOCATION or not os.path.exists(path):
             return
-        GAME_FILE_LOCATION = self.app_state.game_data_path = path
+        GAME_FILE_LOCATION = path
         self.app_state.save_config()
         try:
             slim_init(path)
         except Exception:
             logger.exception("Unable to initialize slim decompression module; game data path may be invalid")
-        self.no_game_button.destroy()
-        self.init_archive_search_bar()
+        if self.no_game_button is not None:
+            self.no_game_button.destroy()
+            self.no_game_button = None
+            self.init_archive_search_bar()
 
     def update_help(self):
         if self.treeview.get_children() or self.hidden_items:
@@ -3546,7 +3614,7 @@ class MainWindow:
         self.reset_unsaved_changes()
         tkinter.messagebox.showinfo(parent=self.root, title="Export mod", message=f"{os.path.basename(path)} is ready.\n\n"
                                     "Add it in your mod manager (Arsenal, HD2 Mod Manager), then deploy. "
-                                    "To change it later, open the .patch_0 file inside it with \"Open a mod\".")
+                                    "To change it later, open the .zip with \"Open a mod\".")
 
     def revert_audio(self, file_id):
         self.mod_handler.get_active_mod().revert_audio(file_id)
@@ -3589,23 +3657,38 @@ class MainWindow:
     def import_patch(self, archive_file: str = ""):
         self.kill_sound()
         if archive_file == "":
-            archive_file = askopenfilename(title="Select patch file", filetypes=[("Patch File", "*.patch_*")])
+            archive_file = askopenfilename(title="Open a mod", filetypes=[("Mods", "*.zip *.patch_*"), ("All files", "*.*")])
         if not archive_file:
             return
+        recent_file = archive_file
+        if archive_file.lower().endswith(".zip"):
+            try:
+                patches = mod_package.list_patches(archive_file)
+                patch = patches[0]
+                if len(patches) > 1:
+                    names = [name.replace("/", "  \u203a  ") for name in patches]
+                    choice = ChoiceWindow(self.root, "Open a mod", "This mod has several parts or versions. Which one do you want to open?", names).show()
+                    if choice is None:
+                        return
+                    patch = patches[choice]
+                archive_file = mod_package.unpack_patch(archive_file, patch, CACHE)
+            except (OSError, ValueError) as e:
+                showerror(parent=self.root, title="Open a mod", message=str(e))
+                return
         if os.path.splitext(archive_file)[1] in (".stream", ".gpu_resources"):
             archive_file = os.path.splitext(archive_file)[0]
-        self.task_manager.schedule(name="Processing Patch Contents", callback=self.import_patch_soundbank_lookup, task=self.import_patch_task, archive_file=archive_file)
+        self.task_manager.schedule(name="Processing Patch Contents", callback=self.import_patch_soundbank_lookup, task=self.import_patch_task, archive_file=archive_file, recent_file=recent_file)
     
     @task
-    def import_patch_task(self, archive_file: str = ""):
+    def import_patch_task(self, archive_file: str = "", recent_file: str = ""):
         new_archive = GameArchive.from_file(archive_file)
         if new_archive is None:
             raise ValueError(f"{os.path.basename(archive_file)} is not a patch file.")
         missing_soundbank_ids = [soundbank_id for soundbank_id in new_archive.get_wwise_banks().keys() if soundbank_id not in self.mod_handler.get_active_mod().get_wwise_banks()]
-        return missing_soundbank_ids, new_archive, archive_file
+        return missing_soundbank_ids, new_archive, archive_file, recent_file
     
     @callback
-    def import_patch_soundbank_lookup(self, missing_soundbank_ids, new_archive, patch_file):
+    def import_patch_soundbank_lookup(self, missing_soundbank_ids, new_archive, patch_file, recent_file):
         archives = set()
         missing_soundbanks = set()
         if len(new_archive.text_banks) > 0 and "9ba626afa44a3aa3" not in self.mod_handler.get_active_mod().get_game_archives().keys():
@@ -3634,7 +3717,7 @@ class MainWindow:
         self.task_manager.schedule(name="Applying Patch", callback=self.import_patch_finished, task=task(self.mod_handler.get_active_mod().import_patch), patch_file=patch_file)
         if reload_view:
             self.task_manager.schedule(name="", callback=self.create_view_callback, task=None)
-        self.update_recent_files(filepath=patch_file)
+        self.update_recent_files(filepath=recent_file)
 
     @callback
     def create_view_callback(self):

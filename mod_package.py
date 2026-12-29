@@ -21,12 +21,14 @@ def safe_file_name(name: str) -> str:
 
 
 def create_manifest(name: str, description: str = "", icon_name: str = "", guid: str = "") -> dict:
-    return {
+    manifest = {
         "Guid": guid or str(uuid.uuid4()),
         "Name": name,
         "Description": description,
-        "IconPath": icon_name,
     }
+    if icon_name:
+        manifest["IconPath"] = icon_name
+    return manifest
 
 
 def read_manifest(path: str) -> dict:
@@ -39,6 +41,44 @@ def read_manifest(path: str) -> dict:
         return manifest if isinstance(manifest, dict) else {}
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return {}
+
+
+def list_patches(path: str) -> list[str]:
+    """
+    The patches in the zip of a mod, which can have several versions to choose from
+
+    @exception
+    - ValueError: there are none
+    """
+    try:
+        with zipfile.ZipFile(path) as package:
+            names = [name for name in package.namelist() if re.search(r"\.patch_\d+$", name)]
+    except zipfile.BadZipFile as e:
+        raise ValueError(f"{os.path.basename(path)} can't be opened: {e}")
+    if not names:
+        raise ValueError(f"{os.path.basename(path)} has no patch file in it.")
+    return names
+
+
+def unpack_patch(path: str, patch: str, folder: str) -> str:
+    """
+    Unpack one of the patches into a new folder and return its path
+
+    @exception
+    - ValueError
+    """
+    try:
+        with zipfile.ZipFile(path) as package:
+            os.makedirs(folder, exist_ok=True)
+            folder = tempfile.mkdtemp(dir=folder)
+            for name in patch, patch + ".stream", patch + ".gpu_resources":
+                if name in package.namelist():
+                    # Only the last part of the name, so nothing ends up outside of the folder
+                    with package.open(name) as source, open(os.path.join(folder, re.split(r"[/\\]", name)[-1]), "wb") as f:
+                        shutil.copyfileobj(source, f)
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
+        raise ValueError(f"{os.path.basename(path)} can't be unpacked: {e}")
+    return os.path.join(folder, re.split(r"[/\\]", patch)[-1])
 
 
 def write_package(mod, output_file: str, name: str, description: str = "", icon: str = ""):

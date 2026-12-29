@@ -113,5 +113,46 @@ class TestAudioClip(unittest.TestCase):
         self.assertIsNone(read_wem_info(b"RIFF"))
 
 
+class TestWavFormats(unittest.TestCase):
+
+    def write(self, kind, bits, data, extensible=False, channels=1):
+        width = bits//8
+        fmt = struct.pack("<HHIIHH", 0xFFFE if extensible else kind, channels, 44100, 44100*channels*width, channels*width, bits)
+        if extensible:
+            fmt += struct.pack("<HHIH14s", 22, bits, 0, kind, b"\x00"*14)
+        chunks = b"".join(name + struct.pack("<I", len(content)) + content + b"\x00"*(len(content)%2)
+                          for name, content in ((b"bext", b"odd"), (b"fmt ", fmt), (b"data", data), (b"LIST", b"end.")))
+        path = os.path.join(self.folder.name, "test.wav")
+        with open(path, "wb") as f:
+            f.write(b"RIFF" + struct.pack("<I", len(chunks) + 4) + b"WAVE" + chunks)
+        return path
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+
+    def test_all_formats(self):
+        values = [0.5, -0.25, 0.0]
+        ints = lambda scale: [int(value*scale) for value in values]
+        for kind, bits, data in (
+            (1, 8, bytes(value + 128 for value in ints(128))),
+            (1, 16, struct.pack("<3h", *ints(2**15))),
+            (1, 24, b"".join(value.to_bytes(3, "little", signed=True) for value in ints(2**23))),
+            (1, 32, struct.pack("<3i", *ints(2**31))),
+            (3, 32, struct.pack("<3f", *values)),
+            (3, 64, struct.pack("<3d", *values)),
+        ):
+            for extensible in (False, True):
+                with self.subTest(kind=kind, bits=bits, extensible=extensible):
+                    clip = AudioClip.from_wav(self.write(kind, bits, data, extensible))
+                    self.assertEqual(clip.samples[:, 0].tolist(), values)
+                    self.assertEqual(clip.sample_rate, 44100)
+
+    def test_bad_files(self):
+        for path in (self.write(2, 4, b"1234"), self.write(1, 16, b"", channels=0)):
+            with self.assertRaises(ValueError):
+                AudioClip.from_wav(path)
+
+
 if __name__ == "__main__":
     unittest.main()

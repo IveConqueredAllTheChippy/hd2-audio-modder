@@ -7,6 +7,7 @@ Makes the folder and zip file for a release, on the system it is for.
 The encoder (third_party/wem-encoder/build.sh) has to be built before, and
 vgmstream is downloaded if its folder isn't there.
 """
+import glob
 import os
 import platform
 import re
@@ -61,6 +62,8 @@ def main():
                     "--distpath", os.path.join(ROOT, "dist"), "--workpath", os.path.join(ROOT, "build"), "--specpath", os.path.join(ROOT, "build"),
                     os.path.join(ROOT, "audio_modder.py")], check=True)
     folder = os.path.join(ROOT, "dist", NAME)
+    for path in glob.glob(os.path.join(folder, "_internal", "api-ms-win-*.dll")) + glob.glob(os.path.join(folder, "_internal", "ucrtbase.dll")):
+        os.remove(path) # parts of Windows 10 and later, some Python distributions have old copies
     for file in ("azure.tcl", "icon.ico", "LICENSE", "THIRD_PARTY.md", "README.md"):
         shutil.copy(os.path.join(ROOT, file), folder)
     shutil.copytree(os.path.join(ROOT, "theme"), os.path.join(folder, "theme"), dirs_exist_ok=True)
