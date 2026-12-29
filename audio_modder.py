@@ -1368,7 +1368,9 @@ class ArchiveSearch(ttk.Entry):
     max_rows = 18
 
     def get_list_height(self, rows: int) -> int:
-        return 4 + self.cmp_list.bbox(0)[3]*min(rows, self.max_rows) if rows and self.cmp_list.bbox(0) else 4 + 20*min(rows, self.max_rows)
+        self.cmp_list.configure(height=min(rows, self.max_rows)) # in lines of text
+        self.cmp_list.update_idletasks()
+        return self.cmp_list.winfo_reqheight()
 
     def on_click(self, event):
         """
