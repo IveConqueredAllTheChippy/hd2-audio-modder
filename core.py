@@ -2531,7 +2531,8 @@ class Mod:
                 except (ValueError, KeyError, OSError) as e:
                     logger.exception(f"Unable to import {file}")
                     reason = e.args[0] if isinstance(e, KeyError) else e
-                    failed.append(f"{os.path.basename(file)}: {reason}")
+                    name = os.path.basename(file)
+                    failed.append(str(reason) if str(reason).startswith(name) else f"{name}: {reason}")
             if temp_files:
                 self.import_wavs(temp_files)
         finally:

@@ -1357,12 +1357,27 @@ class ArchiveSearch(ttk.Entry):
 
         self.bind("<KeyRelease>", self.on_key_release)
         self.bind("<FocusOut>", self.on_focus_out)
+        self.bind("<ButtonRelease-1>", self.on_click)
         self.bind("<Return>", self.on_return)
         self.bind("<Escape>", self.destroy_cmp)
         self.bind("<Up>", self.on_arrow_up)
         self.bind("<Down>", self.on_arrow_down)
         self.language = ""
         self.winfo_toplevel().bind("<Configure>", self.sync_windows)
+
+    max_rows = 18
+
+    def get_list_height(self, rows: int) -> int:
+        return 4 + self.cmp_list.bbox(0)[3]*min(rows, self.max_rows) if rows and self.cmp_list.bbox(0) else 4 + 20*min(rows, self.max_rows)
+
+    def on_click(self, event):
+        """
+        Show what there is to choose from, without having to type
+        """
+        if self.cmp_root is None:
+            self.selection_range(0, tkinter.END)
+            if self.get() == "" or " || " in self.get():
+                self.show_list("")
 
     def sync_windows(self, event=None):
         if self.cmp_root is not None and self.winfo_toplevel() is not None:
@@ -1378,8 +1393,9 @@ class ArchiveSearch(ttk.Entry):
     def on_key_release(self, event: tkinter.Event):
         if event.keysym in self.ignore_keys:
             return
-        query = self.get().lower()
+        self.show_list(self.get().lower())
 
+    def show_list(self, query: str):
         if self.cmp_root != None:
             if self.cmp_list == None:
                 logger.error("Autocomplete error!" \
@@ -1403,14 +1419,13 @@ class ArchiveSearch(ttk.Entry):
             self.cmp_list.delete(0, tkinter.END)
             for archive in archives:
                 self.cmp_list.insert(tkinter.END, archive)
-            height="128"
-            if len(archives) < 7:
-                height=str(2+18*len(archives))
+            height = self.get_list_height(len(archives))
+            if len(archives) <= self.max_rows:
                 try:
                     self.cmp_scrollbar.pack_forget()
                 except:
                     pass
-            elif len(archives) > 7:
+            else:
                 try:
                     self.cmp_scrollbar.pack(side="left", fill="y")
                 except:
@@ -1442,7 +1457,7 @@ class ArchiveSearch(ttk.Entry):
 
         self.cmp_list.pack(side=tkinter.LEFT, fill=tkinter.BOTH, expand=True)
         
-        if len(archives) > 7:
+        if len(archives) > self.max_rows:
             self.cmp_scrollbar = ttk.Scrollbar(self.cmp_root, orient=VERTICAL)
             self.cmp_scrollbar.pack(side="left", fill="y")
             self.cmp_list.configure(yscrollcommand=self.cmp_scrollbar.set)
@@ -1454,9 +1469,7 @@ class ArchiveSearch(ttk.Entry):
         self.cmp_list.selection_set(0)
 
         self.cmp_list.bind("<Double-Button-1>", self.on_return)
-        height="128"
-        if len(archives) < 7:
-            height=str(2+18*len(archives))
+        height = self.get_list_height(len(archives))
         self.cmp_root.geometry(f"{self.winfo_width()}x{height}")
         self.cmp_root.geometry(f"+{self.winfo_rootx()}+{self.winfo_rooty() + self.winfo_height()}")
         
@@ -2696,7 +2709,7 @@ class MainWindow:
             soundbanks = self.name_lookup.query_soundbanks()
         entries: dict[str, LookupResult] = {
                 bank.id: bank
-                for bank in soundbanks}
+                for bank in sorted(soundbanks, key=lambda bank: bank.friendlyname.lower())}
         self.archive_search = ArchiveSearch("{1} || {0}", 
                                             entries=entries,
                                             on_select_cb=self.on_archive_search_bar_return,
@@ -2730,7 +2743,7 @@ class MainWindow:
             soundbanks = self.name_lookup.query_soundbanks(language=category)
         entries: dict[str, LookupResult] = {
                 bank.id: bank
-                for bank in soundbanks}
+                for bank in sorted(soundbanks, key=lambda bank: bank.friendlyname.lower())}
         self.archive_search.set_entries(entries)
         self.archive_search.focus_set()
         self.category_search.selection_clear()
