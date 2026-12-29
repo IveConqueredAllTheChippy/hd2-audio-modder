@@ -1,70 +1,70 @@
-# Audio and Text Modder For Helldivers 2
+# Helldivers 2 Audio Modder
 
-I made this program to help make modding audio data easier.
+Change the sounds, music and texts of Helldivers 2. This is a fork of the
+original [Audio Modder by RaidingForPants](https://github.com/RaidingForPants/hd2-audio-modder),
+with a sound editor inside, a new look, and no need for Wwise or Audacity.
 
-[Mini tutorial for audio modding](https://docs.google.com/document/d/e/2PACX-1vT5mFXlk0iPGF-yoR3hMPrws3iPa4cY5O6PjzLcgz3Jj9vHUh5mYN1P1uWb6QiPA8K5rcvac929icV2/pub)
+## Make your first sound mod
 
-Thanks to everyone behind the [Helldivers 2 Blender Addon](https://github.com/Boxofbiscuits97/HD2SDK-CommunityEdition) for letting me use some of their code.
+1. Download the zip from the releases page, unpack the **whole** folder and start `HD2 Audio Modder.exe`.
+2. The first time, choose the folder of the game (`steamapps/common/Helldivers 2`).
+3. Type the name of a weapon, vehicle or voice at the top left and choose it from the list.
+4. Double click a sound to listen to it.
+5. Click **Replace** to use your own file, or **Edit** to change the sound.
+6. Click **Export mod**, and add the zip in your mod manager (Arsenal or HD2 Mod Manager).
 
-You can use the prebuilt executables (built with PyInstaller) in the releases tab, or you can run the Python.
+The files of the game itself are never changed. To go on with a mod later, unpack its zip and
+open the `.patch_0` file with **Open a mod**.
 
-If you run the Python code, you will need the appropriate distribution of [vgmstream](https://vgmstream.org/) to play audio from within the program. Place the vgmstream folder into the same folder as the Python code.
+## What it can do
+
+- Use `.wav`, `.mp3`, `.ogg`, `.flac`, `.m4a` and `.wem` files directly, without Wwise.
+- Edit sounds: cut, copy, paste, fade, volume, speed and pitch, reverse, radio voice, muffled,
+  lay sounds over each other. With undo, zoom and the original drawn behind your version.
+- Make a sound as loud as the original, in the editor or for every import (Options menu).
+- Put several files on many sounds at once: select the sounds, right click, **Replace**, and choose
+  all the files. They take turns.
+- Give sounds your own names, which the search finds. They are kept in `sound_names.json`.
+- Show only what you changed.
+- Change the texts of the game, and export and import them as JSON.
+- Change music tracks, their timing and volume, and videos (with the RAD Video Tools).
+- Combine mods, and update old patches to the current version of the game (Tools menu).
+
+The [mini tutorial for audio modding](https://docs.google.com/document/d/e/2PACX-1vT5mFXlk0iPGF-yoR3hMPrws3iPa4cY5O6PjzLcgz3Jj9vHUh5mYN1P1uWb6QiPA8K5rcvac929icV2/pub)
+of the original explains more about how the sounds are organised.
+
+## Keys
+
+| Main window | | Sound editor | |
+| --- | --- | --- | --- |
+| Ctrl+O | Open an archive | Space | Play and stop |
+| Ctrl+F | Search | Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+E | Export mod | Ctrl+X, C, V | Cut, copy, paste |
+| Ctrl+S | Write only the patch files | Delete | Delete the selection |
+| Ctrl+I | Import files named after their ID | Ctrl+A, Esc | Select everything, nothing |
+| Ctrl+N | Start a new mod | Mouse wheel | Zoom, with Shift: scroll |
 
 ## Running the Python code
 
-Requires Python 3.10 or later.
+Python 3.10 or later with tkinter is needed, and on Linux and macOS also PortAudio
+(`apt-get install python3-tk portaudio19-dev`, or `brew install portaudio`).
 
-### Windows
-Install [Python 3](https://www.python.org/downloads/windows/). Make sure to check in the Python installer the optional feature "tcl/tk and IDLE".
+    python -m pip install -r requirements.txt
+    python audio_modder.py
 
-Install the dependencies:
+Two folders have to be next to the code:
 
-```python -m pip install -r requirements.txt```
+- `vgmstream-win64`, `vgmstream-linux` or `vgmstream-macos`: the command line version from
+  [vgmstream.org](https://vgmstream.org/).
+- `wem-encoder`: the encoder that `third_party/wem-encoder/build.sh` builds, and
+  `packed_codebooks_aoTuV_603.bin` from the same folder.
 
-Run the program:
+`python build.py` makes a release zip. The tests that don't need the game are
+`python -m unittest tests/core_test.py tests/app_layer_test.py tests/audio_clip_test.py tests/import_test.py tests/interface_test.py`.
 
-```python audio_modder.py```
+## Thanks
 
-### Linux
-PortAudio and tkinter must be installed.
-
-**Ubuntu:**
-
-```apt-get install python3-tk```
-
-```apt-get install portaudio19-dev python-all-dev```
-
-
-Install the dependencies:
-
-```python3 -m pip install -r requirements.txt```
-
-Run the program:
-
-```python3 audio_modder.py```
-
-
-### MacOS
-PortAudio and Python must be installed.
-
-**Python**
-
-Install [Python](https://www.python.org/downloads/macos/).
-
-**PortAudio**
-
-Install [Homebrew package manager](https://brew.sh/).
-
-Install portaudio:
-
-```brew install portaudio```
-
-
-
-Install the dependencies:
-
-```python3 -m pip install -r requirements.txt```
-
-Run the program:
-
-```python3 audio_modder.py```
+To RaidingForPants for making the tool, to everyone who worked on it, and to the people behind the
+[Helldivers 2 Blender Addon](https://github.com/Boxofbiscuits97/HD2SDK-CommunityEdition) for some of its code.
+You can support the original author on [Ko-fi](https://ko-fi.com/raidinforpants).
+Everything else that is used is in [THIRD_PARTY.md](THIRD_PARTY.md).

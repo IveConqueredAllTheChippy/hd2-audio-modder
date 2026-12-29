@@ -12,7 +12,7 @@ from log import logger
 
 DIR = fileutil.to_posix(os.path.dirname(__file__))
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-    DIR = fileutil.to_posix(os.path.dirname(sys.argv[0]))
+    DIR = fileutil.to_posix(os.path.dirname(os.path.abspath(sys.executable)))
 
 CACHE = posixpath.join(DIR, ".cache")
 TMP = posixpath.join(DIR, ".tmp")
@@ -52,15 +52,11 @@ match SYSTEM:
                     fileutil.to_posix(os.environ["WWISEROOT"]),
                     "Authoring/x64/Release/bin/WwiseConsole.exe"
             )
-        else:
-            logger.warning("Failed to locate WwiseConsole.exe")
         SYS_CLIPBOARD = "clip"
     case "Linux":
         VGMSTREAM = "vgmstream-linux/vgmstream-cli"
         FFMPEG = "ffmpeg"
         WWISE_CLI = ""
-        logger.warning("Wwise integration is not supported for Linux. WAV file "
-                       "import is disabled.")
         SYS_CLIPBOARD = "xclip"
     case "Darwin":
         VGMSTREAM = "vgmstream-macos/vgmstream-cli"

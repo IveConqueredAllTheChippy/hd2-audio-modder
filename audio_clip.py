@@ -8,6 +8,7 @@ import uuid
 import wave
 
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 
@@ -255,8 +256,8 @@ class AudioClip:
         """
         if factor <= 0:
             raise ValueError("The speed must be more than 0.")
-        frames = max(1, round(self.frames / factor))
-        return self._new(resample(self.samples, frames))
+        ratio = 1/Fraction(factor).limit_denominator(1000)
+        return self._new(resample(self.samples, max(1, round(self.frames*ratio)), ratio))
 
     def filter(self, low_hz: float = 0, high_hz: float = 0, start: int = 0, end: int | None = None) -> "AudioClip":
         """
@@ -289,7 +290,8 @@ class AudioClip:
                 matched[:, :shared] = samples[:, :shared]
                 samples = matched
         if sample_rate != self.sample_rate and len(samples):
-            samples = resample(samples, max(1, round(len(samples)*sample_rate/self.sample_rate)))
+            samples = resample(samples, max(1, round(len(samples)*sample_rate/self.sample_rate)),
+                               Fraction(sample_rate, self.sample_rate))
         return AudioClip(samples, sample_rate)
 
 
@@ -310,26 +312,29 @@ def fast_length(length: int) -> int:
     return best
 
 
-def resample(samples: np.ndarray, frames: int) -> np.ndarray:
+def resample(samples: np.ndarray, frames: int, ratio: Fraction | None = None) -> np.ndarray:
     """
-    Windowed sinc interpolation
+    Change the number of frames by cutting off or adding high frequencies
+
+    ratio: the exact ratio, if frames is a rounded number
     """
     source_frames = len(samples)
     if frames == source_frames or source_frames == 0:
         return samples
-    step = source_frames / frames
-    cutoff = min(1.0, 1/step)*0.97 # below half the lower sample rate
-    half_width = int(np.ceil(16/cutoff))
-    padded = np.pad(samples, ((half_width, half_width + 1), (0, 0)))
+    if ratio is None:
+        ratio = Fraction(frames / source_frames).limit_denominator(1000)
+    # Silence at the end, because the transform takes the sound for an endless loop
+    needed = source_frames + max(64, min(source_frames, 4800))
+    parts = fast_length(-(-needed // ratio.denominator))
+    size, new_size = parts*ratio.denominator, parts*ratio.numerator
+    bins = min(size, new_size)//2 + 1
+    # Fade out the last few percent instead of a hard edge, which would ring
+    slope = np.ones(bins, np.float32)
+    faded = max(1, bins//25)
+    slope[-faded:] = 0.5 + 0.5*np.cos(np.linspace(0, np.pi, faded, dtype=np.float32))
     result = np.empty((frames, samples.shape[1]), np.float32)
-    offsets = np.arange(-half_width + 1, half_width + 1)
-    block = max(1, 2_000_000 // len(offsets))
-    for first in range(0, frames, block):
-        positions = np.arange(first, min(first + block, frames))*step
-        whole = np.floor(positions).astype(np.int64)
-        distance = (whole[:, None] + offsets) - positions[:, None]
-        window = 0.5 + 0.5*np.cos(np.pi*np.clip(distance/half_width, -1, 1))
-        weights = (cutoff*np.sinc(cutoff*distance)*window).astype(np.float32)
-        parts = padded[whole[:, None] + offsets + half_width]
-        result[first:first+len(positions)] = np.einsum("ij,ijk->ik", weights, parts)
+    for channel in range(samples.shape[1]):
+        spectrum = np.fft.rfft(samples[:, channel], size)[:bins]*slope
+        converted = np.fft.irfft(spectrum, new_size)*(new_size/size)
+        result[:, channel] = np.resize(converted, frames) if len(converted) < frames else converted[:frames]
     return result

@@ -21,6 +21,9 @@ CONFIG_FIELDS = {
     "rad_tools_path": str,
     "wwise_path": str,
     "workspace_paths": set,
+    "use_wwise": bool,
+    "match_volume": bool,
+    "last_mod": dict,
 }
 
 class Config:
@@ -28,7 +31,7 @@ class Config:
     def __init__(self,
                  game_data_path: str,
                  recent_files: list[str] | None = None,
-                 theme: str = "dark_mode",
+                 theme: str = "super_earth",
                  ui_scale: float = 1.0,
                  rowheight_scale: float = 1.0,
                  rad_tools_path: str = "",
@@ -42,6 +45,9 @@ class Config:
         self.ui_scale = ui_scale
         self.rowheight_scale = rowheight_scale
         self.workspace_paths = set() if workspace_paths is None else workspace_paths
+        self.use_wwise = False
+        self.match_volume = False
+        self.last_mod: dict = {} # name, description and icon of the last export
 
     """
     @return (int): A status code to tell whether there are new workspace being 
@@ -112,7 +118,10 @@ def _read_config(config_path: str, old_config_path: str) -> Config | None:
                 return _from_dict(json.load(f))
         if os.path.exists(old_config_path):
             with open(old_config_path, "rb") as f:
-                return _from_dict(vars(ConfigUnpickler(f).load()))
+                old_config = vars(ConfigUnpickler(f).load())
+                if old_config.get("theme") == "dark_mode": # was the default, so start with the new one
+                    del old_config["theme"]
+                return _from_dict(old_config)
     except Exception as e:
         logger.error(f"Unable to read the configuration, starting with a new one: {e}")
     return None

@@ -12,10 +12,9 @@ import zipfile
 import xml.etree.ElementTree as etree
 import json
 import logging
-import PIL.Image
-import PIL.ImageTk
 import random
 import re
+import uuid
 
 from functools import partial
 from functools import cmp_to_key
@@ -52,23 +51,26 @@ import env
 from const import *
 from graph import *
 from slim import slim_init
+import wem_encoder
+import mod_package
+from audio_clip import AudioClip, read_wem_info
+from editor import SoundEditor, Tooltip
+from labels import SoundLabels
+from waveform import PALETTES, WaveformView, format_time
 from log import logger
 
 import sys #added by pito
 
 WINDOW_WIDTH = 1480
 WINDOW_HEIGHT = 848
-VERSION = "1.20.2"
+VERSION = "2.0.0"
 ICON = os.path.join(DIR, "icon.ico")
 
-def resource_path(relative_path):
-    try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = DIR
+AUDIO_FILE_TYPES = [("Sounds", " ".join(f"*{extension}" for extension in SUPPORTED_AUDIO_TYPES))]
 
-    return os.path.join(base_path, relative_path)
-    
+def format_size(size: int) -> str:
+    return f"{size/1048576:.1f} MB" if size >= 1048576 else f"{size/1024:.0f} KB"
+
 def describe_error(error: BaseException) -> str:
     if isinstance(error, KeyError) and error.args:
         return str(error.args[0])
@@ -390,11 +392,13 @@ class OptionsWindow:
         self.theme_var = StringVar()
         self.theme_title = ttk.Label(self.config_frame, font=('Segoe UI', 12), text="Theme:")
         self.theme_frame = Frame(self.config_frame)
+        self.super_earth_button = ttk.Radiobutton(self.theme_frame, text="Super Earth", variable=self.theme_var, value="super_earth")
         self.light_mode_button = ttk.Radiobutton(self.theme_frame, text="Light Mode", variable=self.theme_var, value="light_mode")
         self.dark_mode_button = ttk.Radiobutton(self.theme_frame, text="Dark Mode", variable=self.theme_var, value="dark_mode")
         self.theme_var.set(self.config.theme)
-        self.dark_mode_button.grid(row=0, column=0)
-        self.light_mode_button.grid(row=0, column=1)
+        self.super_earth_button.grid(row=0, column=0)
+        self.dark_mode_button.grid(row=0, column=1)
+        self.light_mode_button.grid(row=0, column=2)
         self.theme_frame.grid_columnconfigure(1, weight=1)
         self.theme_frame.grid_columnconfigure(0, weight=1)
         self.theme_title.grid(row=3, column=0, sticky="e")
@@ -416,7 +420,7 @@ class OptionsWindow:
         self.rad_tools_path.grid(row=5, column=1)
         self.rad_tools_path_button.grid(row=5, column=2, pady=2, padx=2)
 
-        self.wwise_path_title = ttk.Label(self.config_frame, font=('Segoe UI', 12), text="Wwise Path:")
+        self.wwise_path_title = ttk.Label(self.config_frame, font=('Segoe UI', 12), text="Wwise Path (optional):")
         self.wwise_path = ttk.Label(self.config_frame, font=('Segoe UI', 12),
                                         text=display_path(self.config.wwise_path))
         self.wwise_path_button = ttk.Button(self.config_frame, text="Change path",
@@ -424,6 +428,9 @@ class OptionsWindow:
         self.wwise_path_title.grid(row=6, column=0, sticky="e")
         self.wwise_path.grid(row=6, column=1)
         self.wwise_path_button.grid(row=6, column=2, pady=2, padx=2)
+        self.use_wwise_var = tkinter.BooleanVar(self.root, self.config.use_wwise)
+        self.use_wwise_button = ttk.Checkbutton(self.config_frame, text="Convert sounds with Wwise instead of the built in encoder", variable=self.use_wwise_var)
+        self.use_wwise_button.grid(row=7, column=1, columnspan=2, sticky="w")
         
         
         self.button_frame = Frame(self.frame)
@@ -536,12 +543,65 @@ class OptionsWindow:
         if os.path.exists(self.wwise_path.cget("text")) and os.path.isfile(self.wwise_path.cget("text")):
             self.config.wwise_path = self.wwise_path.cget("text")
         self.config.theme = self.theme_var.get()
+        self.config.use_wwise = self.use_wwise_var.get()
         wwise_setup(self.config)
         
     def close_window(self):
         self.root.destroy()
         if self.callback is not None:
             self.callback()
+
+class ExportWindow:
+    """
+    Asks for the name and so on of the mod that is exported
+    """
+
+    def __init__(self, parent, details: dict, callback):
+        self.callback = callback
+        self.icon = details.get("icon", "")
+        if not os.path.exists(self.icon):
+            self.icon = ""
+        self.root = Toplevel(parent)
+        self.root.title("Export mod")
+        self.root.resizable(False, False)
+        self.root.transient(parent)
+        frame = ttk.Frame(self.root)
+        frame.pack(padx=16, pady=16)
+        ttk.Label(frame, text="Name of your mod").pack(anchor="w")
+        self.name_var = tkinter.StringVar(self.root, details.get("name", ""))
+        name_entry = ttk.Entry(frame, textvariable=self.name_var, width=60)
+        name_entry.pack(fill="x", pady=(2, 10))
+        ttk.Label(frame, text="Description (you can leave it empty)").pack(anchor="w")
+        self.description = Text(frame, height=5, width=60, highlightthickness=1, highlightbackground="#7a8088", borderwidth=0, padx=6, pady=6)
+        self.description.insert("1.0", details.get("description", ""))
+        self.description.pack(fill="x", pady=(2, 10))
+        icon_frame = ttk.Frame(frame)
+        icon_frame.pack(fill="x")
+        ttk.Button(icon_frame, text="Choose a picture...", command=self.choose_icon).pack(side="left")
+        self.icon_label = ttk.Label(icon_frame, text=os.path.basename(self.icon) or "No picture")
+        self.icon_label.pack(side="left", padx=8)
+        button_frame = ttk.Frame(frame)
+        button_frame.pack(fill="x", pady=(16, 0))
+        ttk.Button(button_frame, text="Export", style="Accent.TButton", command=self.export).pack(side="right")
+        ttk.Button(button_frame, text="Cancel", command=self.root.destroy).pack(side="right", padx=6)
+        self.root.bind("<Escape>", lambda event: self.root.destroy())
+        name_entry.bind("<Return>", lambda event: self.export())
+        name_entry.focus_set()
+
+    def choose_icon(self):
+        path = askopenfilename(parent=self.root, title="Choose a picture", filetypes=[("Pictures", " ".join(f"*{extension}" for extension in mod_package.ICON_TYPES))])
+        if path:
+            self.icon = path
+            self.icon_label.configure(text=os.path.basename(path))
+
+    def export(self):
+        name = self.name_var.get().strip()
+        if not name:
+            showwarning(parent=self.root, title="Export mod", message="Give your mod a name first.")
+            return
+        details = {"name": name, "description": self.description.get("1.0", "end").strip(), "icon": self.icon}
+        self.root.destroy()
+        self.callback(details)
 
 class PopupWindow:
     def __init__(self, message, title="Missing Data!"):
@@ -575,7 +635,7 @@ class StringEntryWindow:
         self.string_entry = None
         self.fake_image = tkinter.PhotoImage(width=1, height=1)
         
-        self.revert_button = ttk.Button(self.frame, text="\u21b6", command=self.revert)
+        self.revert_button = ttk.Button(self.frame, text="Undo changes", command=self.revert)
         
         self.apply_button = ttk.Button(self.frame, text="Apply", command=self.apply_changes)
         self.text_box.pack(anchor="w", fill="x")
@@ -618,7 +678,7 @@ class MusicTrackWindow:
         self.play = play
         self.fake_image = tkinter.PhotoImage(width=1, height=1)
         self.title_label = ttk.Label(self.frame, font=('Segoe UI', 14), width=50, anchor="center")
-        self.revert_button = ttk.Button(self.button_container, text='\u21b6', image=self.fake_image, compound='c', width=2, command=self.revert)
+        self.revert_button = ttk.Button(self.button_container, text="Undo changes", command=self.revert)
         self.play_button = ttk.Button(self.button_container, text="\u23f5", image=self.fake_image, compound="c", width=2, command=self.play_audio)
         self.play_at_text_var = tkinter.StringVar(self.frame)
         self.duration_text_var = tkinter.StringVar(self.frame)
@@ -829,163 +889,194 @@ class MusicTrackWindow:
         
         
 class AudioSourceWindow:
+    """
+    Everything about one sound. The window it is in provides the actions.
+    """
     
-    def __init__(self, parent, play, update_modified):
+    def __init__(self, parent, window):
+        self.window = window
         self.frame = Frame(parent)
-        self.button_frame = Frame(self.frame)
-        self.update_modified = update_modified
         self.parent_base_params = []
-        self.fake_image = tkinter.PhotoImage(width=1, height=1)
-        self.play = play
-        self.track_info = None
         self.audio = None
-        self.gain_index = -1
         self.gain_val = 0
-        self.title_label = ttk.Label(self.frame, font=('Segoe UI', 14), width=50, anchor="center")
-        self.revert_button = ttk.Button(self.button_frame, text='\u21b6', image=self.fake_image, compound='c', width=2, command=self.revert)
-        self.play_button = ttk.Button(self.button_frame, text= '\u23f5', image=self.fake_image, compound='c', width=2)
-        self.play_original_button = ttk.Button(self.button_frame, text= '\u23f5', width=2)
-        self.play_original_label = ttk.Label(self.button_frame, font=('Segoe UI', 12), text="Play Original Audio")
-        self.play_at_text_var = tkinter.StringVar(self.frame)
-        self.duration_text_var = tkinter.StringVar(self.frame)
-        self.start_offset_text_var = tkinter.StringVar(self.frame)
-        self.end_offset_text_var = tkinter.StringVar(self.frame)
-        
-        self.play_at_label = ttk.Label(self.frame,
-                                   text="Play At (ms)",
-                                   font=('Segoe UI', 12),
-                                   anchor="center")
-        self.play_at_text = ttk.Entry(self.frame, textvariable=self.play_at_text_var, font=('Segoe UI', 12), width=54)
-        
-        
-        self.duration_label = ttk.Label(self.frame,
-                                    text="Duration (ms)",
-                                    font=('Segoe UI', 12),
-                                    anchor="center")
-        self.duration_text = ttk.Entry(self.frame, textvariable=self.duration_text_var, font=('Segoe UI', 12), width=54)
-        
-        
-        self.start_offset_label = ttk.Label(self.frame,
-                                        text="Start Trim (ms)",
-                                        font=('Segoe UI', 12),
-                                        anchor="center")
-        self.start_offset_text = ttk.Entry(self.frame, textvariable=self.start_offset_text_var, font=('Segoe UI', 12), width=54)
-        
-        
-        self.end_offset_label = ttk.Label(self.frame,
-                                      text="End Trim (ms)",
-                                      font=('Segoe UI', 12),
-                                      anchor="center")
-        self.end_offset_text = ttk.Entry(self.frame, textvariable=self.end_offset_text_var, font=('Segoe UI', 12), width=54)
+        self.preview_id = 0
 
-        self.apply_button = ttk.Button(self.button_frame, text="Apply", command=self.apply_changes)
-        
-        self.title_label.pack(pady=5)
+        self.title_label = ttk.Label(self.frame, font=('Segoe UI', 14, 'bold'), anchor="w")
+        self.title_label.pack(fill="x", pady=(2, 0))
+        self.facts_label = ttk.Label(self.frame, anchor="w")
+        self.facts_label.pack(fill="x", pady=(0, 6))
 
-        self.parent_text_box = Text(self.frame, font=('Segoe UI', 12), highlightthickness=0, borderwidth=0)
-        self.parent_text_box.configure(state="disabled")
+        self.wave = WaveformView(self.frame, window.app_state.theme, height=110, on_seek=self.seek)
+        self.wave.pack(fill="x")
+
+        play_frame = Frame(self.frame)
+        play_frame.pack(fill="x", pady=(8, 0))
+        self.play_button = ttk.Button(play_frame, text="\u25b6  Play", command=lambda: self.window.play_audio(self.audio.get_short_id()))
+        self.play_button.pack(side="left")
+        self.play_original_button = ttk.Button(play_frame, text="\u25b6  Play original", command=lambda: self.window.play_audio(-self.audio.get_short_id()))
+
+        edit_frame = Frame(self.frame)
+        edit_frame.pack(fill="x", pady=(8, 0))
+        self.replace_button = ttk.Button(edit_frame, text="Replace...", style="Accent.TButton", command=lambda: self.window.targeted_import([self.audio.get_short_id()]))
+        self.replace_button.pack(side="left")
+        Tooltip(self.replace_button, "Use your own .wav, .mp3, .ogg, .flac or .m4a file for this sound")
+        self.edit_button = ttk.Button(edit_frame, text="Edit...", command=lambda: self.window.edit_sound(self.audio.get_short_id()))
+        self.edit_button.pack(side="left", padx=6)
+        Tooltip(self.edit_button, "Cut, fade, change volume, speed and more")
+        self.save_button = ttk.Button(edit_frame, text="Save as .wav", command=lambda: self.window.save_sound(self.audio.get_short_id()))
+        self.save_button.pack(side="left")
+        self.revert_button = ttk.Button(edit_frame, text="Undo changes", command=self.revert)
+
+        name_frame = Frame(self.frame)
+        name_frame.pack(fill="x", pady=(14, 0))
+        ttk.Label(name_frame, text="Your name for this sound").pack(anchor="w")
+        self.name_var = tkinter.StringVar(self.frame)
+        self.name_entry = ttk.Entry(name_frame, textvariable=self.name_var)
+        self.name_entry.pack(fill="x", pady=(2, 0))
+        self.name_entry.bind("<Return>", self.save_name)
+        self.name_entry.bind("<FocusOut>", self.save_name)
+        Tooltip(self.name_entry, "The game only has numbers. Names are kept on your computer, and the search finds them.")
+
+        self.gain_frame = Frame(self.frame)
+        self.gain_label = ttk.Label(self.gain_frame, text="Volume in the game (dB, make-up gain)")
+        self.gain_label.pack(anchor="w")
+        self.gain_prop_var = tkinter.StringVar(self.frame)
+        self.gain_prop_entry = ttk.Entry(self.gain_frame, textvariable=self.gain_prop_var, width=10)
+        self.gain_prop_entry.pack(side="left", pady=(2, 0))
+        self.gain_prop_entry.bind("<Return>", lambda event: self.apply_changes())
+        ttk.Button(self.gain_frame, text="Set", command=self.apply_changes).pack(side="left", padx=6)
+        Tooltip(self.gain_prop_entry, "0 is normal. 6 is about twice as loud, -6 about half.")
+
+        self.parent_text_box = Text(self.frame, font=('Segoe UI', 9), height=8, highlightthickness=0, borderwidth=0)
         self.parent_text_box.bind("<1>", lambda event: self.parent_text_box.focus_set())
-        self.parent_text_box.pack(pady=5, side="bottom", anchor="w")
-        self.gain_prop_var = tk.DoubleVar()
-        self.gain_prop_entry = ttk.Entry(self.frame, textvariable=self.gain_prop_var, font=('Segoe UI', 12), width=20)
-        self.add_gain_button = ttk.Button(self.frame, text="Add Make Up Gain", command=self.add_gain)
-        self.gain_label = ttk.Label(self.frame, text="Make Up Gain (db)", font=('Segoe UI', 12))
-
-    def add_gain(self):
-        for base_param in self.parent_base_params:
-            if 0x05 not in base_param.propBundle.pIDs:
-                base_param.propBundle.add_prop_value_float(0x05, 0)
-        self.reload_widgets()
-        
-    def set_audio(self, audio):
-        self.audio = audio
-        self.parent_base_params = []
-        self.parent_text_box.configure(state="normal")
-        self.parent_text_box.delete(1.0, tk.END)
-        if len([p for p in self.audio.parents if isinstance(p, (wwise_hierarchy_154.Sound, wwise_hierarchy_140.Sound, wwise_hierarchy_140.MusicTrack, wwise_hierarchy_154.MusicTrack))]) > 0:
-            self.parent_text_box.insert(tk.END, f"Parent Wwise Source object id(s):")
-            for parent in [p for p in self.audio.parents if isinstance(p, (wwise_hierarchy_154.Sound, wwise_hierarchy_140.Sound, wwise_hierarchy_140.MusicTrack, wwise_hierarchy_154.MusicTrack))]:
-                self.parent_base_params.append(copy.deepcopy(parent.baseParam))
-                self.parent_text_box.insert(tk.END, "\n"+f"{parent.get_id()}")
-            self.parent_text_box.insert(tk.END, "\n\n")
-        if self.audio.stream_type != BANK:
-            self.parent_text_box.insert(tk.END, "Wwise Short ID: \n" + f"{self.audio.get_short_id()}")
         self.parent_text_box.configure(state="disabled")
-        self.gain_index = -1
+        self.parent_text_box.pack(fill="x", side="bottom", pady=(14, 0))
 
-        self.title_label.configure(text=f"Info for {audio.get_id()}.wem")
-        self.play_button.configure(text= '\u23f5')
+    def set_theme(self, theme):
+        self.wave.set_theme(theme)
+        
+    def get_parents(self):
+        return [p for p in self.audio.parents if isinstance(p, (wwise_hierarchy_154.Sound, wwise_hierarchy_140.Sound, wwise_hierarchy_140.MusicTrack, wwise_hierarchy_154.MusicTrack))]
+
+    def save_name(self, event=None):
+        if self.audio is not None:
+            self.window.set_sound_name(self.audio, self.name_var.get())
+
+    def set_audio(self, audio):
+        self.save_name() # of the sound that was shown before
+        self.audio = audio
+        self.name_var.set(self.window.labels.get(audio.get_short_id()))
         self.reload_widgets()
+
+        details = []
+        parents = self.get_parents()
+        if parents:
+            details.append("Wwise objects: " + ", ".join(str(parent.get_id()) for parent in parents))
+        details.append(f"Wwise short ID: {audio.get_short_id()}")
+        if audio.stream_type != BANK:
+            details.append(f"File ID: {audio.get_id()}")
+        self.parent_text_box.configure(state="normal")
+        self.parent_text_box.delete(1.0, tkinter.END)
+        self.parent_text_box.insert(tkinter.END, "\n".join(details))
+        self.parent_text_box.configure(state="disabled")
 
     def reload_widgets(self):
-        self.button_frame.pack_forget()
-        self.revert_button.pack_forget()
-        self.play_button.pack_forget()
-        self.apply_button.pack_forget()
-        self.play_original_label.forget()
-        self.play_original_button.forget()
-        self.gain_label.pack_forget()
-        self.gain_prop_entry.pack_forget()
-        self.add_gain_button.pack_forget()
-        self.parent_text_box.pack_forget()
-        gain_found = False
-        for i, parent_base_param in enumerate(self.parent_base_params):
-            props = parent_base_param.propBundle
-            if 0x05 in props.pIDs:  # makeup gain is ID 5
-                gain_found = True
-                if self.gain_index == -1:
-                    self.gain_index = i
-                    self.gain_val = float(struct.unpack("<f", props.pValues[props.pIDs.index(0x05)])[0])
-                self.gain_prop_var.set(float(struct.unpack("<f", props.pValues[props.pIDs.index(0x05)])[0]))
-                self.gain_label.pack(anchor="w")
-                self.gain_prop_entry.pack(anchor="w", pady=5)
-                break
-        if not gain_found:
-            self.add_gain_button.pack(anchor="w", pady=5)
-        self.play_button.configure(command=partial(self.play, self.audio.get_short_id()))
-        self.play_original_button.configure(command=partial(self.play, -self.audio.get_short_id()))
-        self.revert_button.pack(side="left")
-        self.play_button.pack(side="left", padx=2)
-        self.apply_button.pack(side="left")
-        self.button_frame.pack(anchor="w", fill="x")
-        
-        self.parent_text_box.pack(pady=5)
+        audio = self.audio
+        self.title_label.configure(text=self.window.labels.display_name(audio.get_short_id(), f"{audio.get_id()}.wem"))
+        data = audio.get_data()
+        info = read_wem_info(data)
+        facts = [format_size(len(data))]
+        if info is not None:
+            channels = {1: "mono", 2: "stereo"}.get(info.channels, f"{info.channels} channels")
+            facts = [format_time(info.duration), channels, f"{info.sample_rate} Hz"] + facts
+        facts.append("changed" if audio.modified else "original")
+        self.facts_label.configure(text="   \u00b7   ".join(facts))
 
-        if self.audio.modified and self.audio.data_old != b"":
-            self.play_original_button.pack(side="right", anchor="e")
-            self.play_original_label.pack(side="right", anchor="e")
-            
+        self.play_original_button.pack_forget()
+        self.revert_button.pack_forget()
+        if audio.modified and audio.data_old != b"":
+            self.play_original_button.pack(side="left", padx=6)
+        self.parent_base_params = [copy.deepcopy(parent.baseParam) for parent in self.get_parents()]
+        if audio.modified or any(parent.modified for parent in self.get_parents()):
+            self.revert_button.pack(side="left", padx=6)
+
+        self.gain_frame.pack_forget()
+        if self.parent_base_params:
+            self.gain_val = next((value for value in map(self.get_gain, self.parent_base_params) if value is not None), 0.0)
+            self.gain_prop_var.set(f"{self.gain_val:g}")
+            self.gain_frame.pack(fill="x", pady=(14, 0))
+        self.load_preview()
+
+    def load_preview(self):
+        """
+        Decode the sound for the drawing on another thread, and not at all if
+        another sound is selected right away
+        """
+        self.preview_id += 1
+        preview_id = self.preview_id
+        self.wave.set_clip(None, message="...")
+        self.frame.after(120, self.start_preview, preview_id)
+
+    def start_preview(self, preview_id):
+        if preview_id != self.preview_id:
+            return
+        data = bytes(self.audio.get_data())
+        old_data = bytes(self.audio.data_old) if self.audio.modified and self.audio.data_old != b"" else None
+
+        def decode():
+            clip, original, message = None, None, ""
+            try:
+                clip = AudioClip.decode(data)
+                original = AudioClip.decode(old_data) if old_data is not None else None
+            except (OSError, ValueError):
+                message = "" if clip is not None else "No preview"
+            self.window.ui_queue.call(self.show_preview, preview_id, clip, original, message)
+
+        threading.Thread(target=decode, daemon=True).start()
+
+    def show_preview(self, preview_id, clip, original, message):
+        if preview_id == self.preview_id:
+            self.wave.set_clip(clip, original, message=message)
+
+    def seek(self, seconds):
+        self.window.play_audio(self.audio.get_short_id())
+        self.window.audio_player.seek(seconds)
+
+    @staticmethod
+    def get_gain(base_param):
+        props = base_param.propBundle
+        if 0x05 not in props.pIDs: # make-up gain
+            return None
+        return float(struct.unpack("<f", props.pValues[props.pIDs.index(0x05)])[0])
+
     def revert(self):
         self.audio.revert_modifications()
-        for parent in [p for p in self.audio.parents if
-                       isinstance(p, (wwise_hierarchy_154.Sound, wwise_hierarchy_140.Sound, wwise_hierarchy_140.MusicTrack, wwise_hierarchy_154.MusicTrack))]:
+        for parent in self.get_parents():
             parent.revert_modifications()
-        if self.track_info is not None:
-            self.track_info.revert_modifications()
-            self.play_at_text.delete(0, 'end')
-            self.duration_text.delete(0, 'end')
-            self.start_offset_text.delete(0, 'end')
-            self.end_offset_text.delete(0, 'end')
-            self.play_at_text.insert(END, f"{self.track_info.play_at}")
-            self.duration_text.insert(END, f"{self.track_info.source_duration}")
-            self.start_offset_text.insert(END, f"{self.track_info.begin_trim_offset}")
-            self.end_offset_text.insert(END, f"{self.track_info.end_trim_offset}")
-        self.update_modified([self.audio])
-        self.gain_index = -1
-        self.reload_widgets()
+        self.window.check_modified([self.audio])
         self.set_audio(self.audio)
         
     def apply_changes(self):
-        if self.track_info is not None:
-            self.track_info.set_data(play_at=float(self.play_at_text_var.get()), begin_trim_offset=float(self.start_offset_text_var.get()), end_trim_offset=float(self.end_offset_text_var.get()), source_duration=float(self.duration_text_var.get()))
-        for base_param in self.parent_base_params:
-            if 0x05 in base_param.propBundle.pIDs:
-                base_param.propBundle.set_prop_value_float_by_pid(0x05, float(struct.unpack("<f", base_param.propBundle.pValues[base_param.propBundle.pIDs.index(0x05)])[0]) + (self.gain_prop_var.get() - self.gain_val))
-        parents = [p for p in self.audio.parents if isinstance(p, (wwise_hierarchy_154.Sound, wwise_hierarchy_140.Sound, wwise_hierarchy_140.MusicTrack, wwise_hierarchy_154.MusicTrack))]
-        if len(parents) > 0:
-            for i, parent in enumerate(parents):
-                parent.set_data(baseParam=self.parent_base_params[i])
-        self.update_modified(parents + [self.audio])
+        try:
+            gain = float(self.gain_prop_var.get().replace(",", "."))
+        except ValueError:
+            gain = None
+        if gain is None or not -96 <= gain <= 96:
+            showerror(parent=self.frame, title="Volume", message="The volume has to be a number from -96 to 96.")
+            return
+        change = gain - self.gain_val
+        if change == 0:
+            return
+        parents = self.get_parents()
+        for parent, base_param in zip(parents, self.parent_base_params):
+            old_gain = self.get_gain(base_param)
+            if old_gain is None:
+                base_param.propBundle.add_prop_value_float(0x05, change)
+            else:
+                base_param.propBundle.set_prop_value_float_by_pid(0x05, old_gain + change)
+            parent.set_data(baseParam=base_param)
+        self.window.check_modified(parents + [self.audio])
+        self.reload_widgets()
 
 class SequenceContainerWindow:
     def __init__(self, parent, update_modified):
@@ -1003,8 +1094,7 @@ class SequenceContainerWindow:
         self.apply_button = ttk.Button(self.frame, text="Apply", command=self.apply_changes)
         self.fake_image = tkinter.PhotoImage(width=1, height=1)
         self.add_gain_button = ttk.Button(self.frame, text="Add Make Up Gain", command=self.add_gain)
-        self.revert_button = ttk.Button(self.frame, text='\u21b6', image=self.fake_image, compound='c',
-                                        width=2, command=self.revert)
+        self.revert_button = ttk.Button(self.frame, text="Undo changes", command=self.revert)
         self.title_label = ttk.Label(self.frame, text="Info for ", font=('Segoe UI', 14))
         self.gain_label = ttk.Label(self.frame, text="Make Up Gain (db)", font=('Segoe UI', 12))
         self.title_label.pack()
@@ -1087,7 +1177,7 @@ class MusicSegmentWindow:
                                     text="Start fade-out (ms)",
                                     font=('Segoe UI', 12))
         self.fade_out_text = ttk.Entry(self.frame, textvariable=self.fade_out_text_var, font=('Segoe UI', 12), width=20)
-        self.revert_button = ttk.Button(self.frame, text="\u21b6", command=self.revert)
+        self.revert_button = ttk.Button(self.frame, text="Undo changes", command=self.revert)
         self.apply_button = ttk.Button(self.frame, text="Apply", command=self.apply_changes)
         
         self.title_label.pack(pady=5)
@@ -1158,7 +1248,7 @@ class EventWindow:
                                       text="End Trim (ms)",
                                       font=('Segoe UI', 12))
         self.end_offset_text = ttk.Entry(self.frame, textvariable=self.end_offset_text_var, font=('Segoe UI', 12), width=54)
-        self.revert_button = ttk.Button(self.frame, text="\u21b6", command=self.revert)
+        self.revert_button = ttk.Button(self.frame, text="Undo changes", command=self.revert)
         self.apply_button = ttk.Button(self.frame, text="Apply", command=self.apply_changes)
         
         self.title_label.pack(pady=5)
@@ -1417,107 +1507,104 @@ def callback(func):
     return func
 
 class AudioPlayerWindow:
+    """
+    The bar at the bottom that plays sounds
+    """
 
-    def __init__(self, parent):
-        self.parent = parent
+    def __init__(self, parent, ui_queue, theme):
+        self.ui_queue = ui_queue
         self.sound_handler = SoundHandler.get_instance()
-        self.frame = Frame(parent)
-        self.play_button = ttk.Button(self.frame, text='\u23f5', width=2, command=self.button_pressed)
-        self.time_var = DoubleVar()
-        self.slider = ttk.Scale(self.frame, variable=self.time_var, from_=0, to=100, orient="horizontal")
-        self.start_label = ttk.Label(self.frame, text="00:00.00")
-        self.end_label = ttk.Label(self.frame, text="00:00.00")
-        self.name_label = ttk.Label(self.frame, text="Now Playing: ")
-        self.name_label.pack(side="top")
-        self.play_button.pack(side="left")
-        self.start_label.pack(side="left")
-        self.slider.pack(side="left", fill='x', expand=True)
-        self.end_label.pack(side="left")
-        self.frame.pack(fill='x', expand=True, padx=5)
-        self.audio_playing = False
-        self.audio_ended = False
-        self.audio_duration = 0
+        self.sound = None # (id, .wem contents, name)
+        self.clip = None
+        self.frame = ttk.Frame(parent)
+        self.play_button = ttk.Button(self.frame, text="\u25b6", width=3, command=self.button_pressed)
+        self.play_button.pack(side="left", padx=(10, 8), pady=8)
+        Tooltip(self.play_button, "Play or pause")
+        self.time_label = ttk.Label(self.frame, text="", width=17, anchor="e")
+        self.time_label.pack(side="right", padx=(8, 12))
+        self.name_label = ttk.Label(self.frame, text="Double click a sound to play it", width=38, anchor="w")
+        self.name_label.pack(side="left", padx=(0, 8))
+        self.wave = WaveformView(self.frame, theme, height=44, on_seek=self.seek)
+        self.wave.pack(side="left", fill="x", expand=True, pady=6)
 
-        self.slider.bind("<Button-1>", self.slider_grabbed)
-        self.slider.bind("<ButtonRelease-1>", self.slider_released)
+    @property
+    def is_loaded(self) -> bool:
+        return self.sound is not None and self.sound_handler.audio_id == self.sound[0] and self.sound_handler.audio_process is not None
 
-    def reset(self):
-        self.audio_playing = False
-        self.audio_ended = False
-        self.audio_duration = 0
-        self.time_var.set(0)
-        self.start_label.configure(text="00:00.00")
-        self.end_label.configure(text="00:00.00")
-        self.play_button.configure(text="\u23f5")
-        self.name_label.configure(text=f"Now Playing:")
-        self.sound_handler.kill_sound()
+    def play_audio(self, sound_id, sound_data: bytes | bytearray, name: str, start: float = 0.0):
+        if self.sound is None or self.sound[1] is not sound_data or self.clip is None:
+            self.clip = AudioClip.decode(sound_data)
+            self.wave.set_clip(self.clip)
+        self.sound = (sound_id, sound_data, name)
+        path = os.path.join(TMP, f"play_{uuid.uuid4().hex}.wav")
+        self.clip.to_wav(path)
+        sound = self.sound
+        self.sound_handler.play_wave_file(sound_id, path, callback=partial(self.ui_queue.call, self.audio_finished, sound),
+                                          update_func=partial(self.ui_queue.call, self.set_time, sound))
+        self.name_label.configure(text=name)
+        self.play_button.configure(text="\u23f8")
+        if start:
+            self.sound_handler.seek(start)
+        self.show_time(start)
 
-    def set_slider_callback(self, callback):
-        self.slider.configure(command=callback)
+    def show_time(self, seconds):
+        self.wave.set_position(seconds)
+        self.time_label.configure(text=f"{format_time(seconds)} / {format_time(self.clip.duration)}" if self.clip is not None else "")
 
-    def set_button_callback(self, callback):
-        self.play_button.configure(command=callback)
+    def set_time(self, sound, seconds):
+        if sound is self.sound and self.is_loaded and self.sound_handler.playing:
+            self.show_time(seconds)
 
-    def play_audio(self, sound_id: int, sound_data: bytearray):
-        self.sound_handler.play_audio(sound_id, sound_data, callback=partial(self.ui_queue.call, self.audio_finished, sound_id))
-        self.name_label.configure(text=f"Now Playing: {sound_id}.wem")
-
-    def set_new_audio(self, duration):
-        self.slider.configure(to=duration)
-        self.audio_duration = duration
-        self.slider.set(0)
-        self.end_label.configure(text=f"{int(float(duration)//60):02}:{float(duration)%60:05.2f}")
-
-    def set_time(self, time, autoplay=True):
-        self.time_var.set(time)
-        if autoplay:
-            self.audio_playing = True
-            self.play_button.configure(text="\u23f8")
-        self.audio_ended = False
-        self.start_label.configure(text=f"{int(float(time)//60):02}:{float(time)%60:05.2f}")
-
-    def audio_finished(self, sound_id=None):
-        if sound_id != self.sound_handler.audio_id:
+    def audio_finished(self, sound):
+        if sound is not self.sound:
             return # another sound was started in the meantime
-        self.time_var.set(self.audio_duration)
-        self.start_label.configure(text=f"{int(float(self.audio_duration)//60):02}:{float(self.audio_duration)%60:05.2f}")
-        self.audio_playing = False
-        self.audio_ended = True
-        self.play_button.configure(text="\u23f5")
+        if self.is_loaded:
+            self.sound_handler.callback = None
+            self.sound_handler.kill_sound()
+        self.show_time(0)
+        self.play_button.configure(text="\u25b6")
 
-    def slider_grabbed(self, event):
-        self.sound_handler.pause()
+    def seek(self, seconds):
+        if self.sound is None:
+            return
+        if self.is_loaded:
+            self.sound_handler.seek(seconds)
+        self.show_time(seconds)
 
-    def slider_released(self, event):
-        if self.audio_playing:
-            self.sound_handler.play()
+    def pause(self):
+        if self.is_loaded:
+            self.sound_handler.pause()
+        self.play_button.configure(text="\u25b6")
 
     def button_pressed(self):
-        if self.audio_ended:
-            self.set_time(0, autoplay=True)
-            self.sound_handler.seek(0)
-            self.play_button.configure(text="\u23f8")
-            self.sound_handler.toggle_play_pause()
-            self.sound_handler.toggle_play_pause()
-            self.sound_handler.play()
-        else:
-            self.sound_handler.toggle_play_pause()
-            self.audio_playing = self.sound_handler.playing
-            if self.sound_handler.playing:
-                self.play_button.configure(text="\u23f8")
-            else:
-                self.play_button.configure(text="\u23f5")
+        if self.sound is None:
+            return
+        if not self.is_loaded:
+            self.play_audio(*self.sound, start=self.wave.position)
+            return
+        self.sound_handler.toggle_play_pause()
+        self.play_button.configure(text="\u23f8" if self.sound_handler.playing else "\u25b6")
+
+ALL_LANGUAGES = "All languages"
+
+HELP_TEXT = """How to make a sound mod
+
+1. Type the name of a weapon, vehicle or voice at the top left and choose it from the list. Its sounds appear here. Double click one to listen to it.
+
+2. Click the sound you want to change. On the right you can edit it or replace it with your own file (.wav, .mp3, .ogg, .flac, .m4a). You can also drop a file on a sound.
+
+3. Press "Export mod" and install the .zip with your mod manager.
+
+The game's own files are never changed."""
 
 class MainWindow:
 
-    dark_mode_bg = "#333333"
-    dark_mode_fg = "#ffffff"
-    dark_mode_modified_bg = "#ffffff"
-    dark_mode_modified_fg = "#333333"
-    light_mode_bg = "#ffffff"
-    light_mode_fg = "#000000"
-    light_mode_modified_bg = "#7CFC00"
-    light_mode_modified_fg = "#000000"
+    # theme -> background and text of changed entries
+    MODIFIED_COLORS = {
+        "super_earth": ("#3a3516", "#ffe45c"),
+        "dark_mode": ("#1f4a73", "#ffffff"),
+        "light_mode": ("#d5efc8", "#000000"),
+    }
 
     def __init__(self, 
                  app_state: cfg.Config, 
@@ -1547,6 +1634,9 @@ class MainWindow:
         
         self.file_upload_window = None
         self.options_window = None
+        self.labels = SoundLabels()
+        self.editor: SoundEditor | None = None
+        self.hidden_items = [] # (item, parent, index) while only changed entries are shown
         
         try:
             self.root.tk.call("source", os.path.join(DIR, "azure.tcl"))
@@ -1557,43 +1647,60 @@ class MainWindow:
 
         self.fake_image = tkinter.PhotoImage(width=1, height=1)
 
-        self.top_bar = Frame(self.root, width=WINDOW_WIDTH, height=40)
+        self.top_bar = Frame(self.root)
+        self.top_bar.pack(side="top", fill="x", padx=10, pady=(10, 4))
         self.search_text_var = tkinter.StringVar(self.root)
-        self.search_bar = ttk.Entry(self.top_bar, textvariable=self.search_text_var, font=('Segoe UI', 14))
-        self.top_bar.pack(side="top", fill='x')
+
+        open_box = Frame(self.top_bar)
+        open_box.pack(side="left", padx=(0, 24))
+        ttk.Label(open_box, text="1. Find a weapon, vehicle, voice...").pack(anchor="w")
+        self.archive_box = Frame(open_box)
+        self.archive_box.pack(anchor="w", pady=(2, 0))
         if os.path.exists(GAME_FILE_LOCATION):
             self.init_archive_search_bar()
+        else:
+            self.no_game_button = ttk.Button(self.archive_box, text="Choose the game folder...", style="Accent.TButton", command=self.choose_game_folder)
+            self.no_game_button.pack(side="left")
 
-        self.up_button = ttk.Button(self.top_bar, text='\u25b2',
-                                    width=2, command=self.search_up)
-        self.down_button = ttk.Button(self.top_bar, text='\u25bc',
-                                      width=2, command=self.search_down)
+        search_box = Frame(self.top_bar)
+        search_box.pack(side="left")
+        ttk.Label(search_box, text="2. Search in what is open (ID or your own name)").pack(anchor="w")
+        search_row = Frame(search_box)
+        search_row.pack(anchor="w", pady=(2, 0))
+        self.search_bar = ttk.Entry(search_row, textvariable=self.search_text_var, width=28)
+        self.search_bar.pack(side="left")
+        self.up_button = ttk.Button(search_row, text='\u25b2', width=2, command=self.search_up)
+        self.down_button = ttk.Button(search_row, text='\u25bc', width=2, command=self.search_down)
+        self.up_button.pack(side="left", padx=(4, 0))
+        self.down_button.pack(side="left", padx=(2, 0))
+        self.search_label = ttk.Label(search_row, width=9)
+        self.search_label.pack(side="left", padx=4)
+        Tooltip(self.search_bar, "Press Enter to search, and the arrows for the next match")
+        self.only_changed = tkinter.BooleanVar(self.root, False)
+        ttk.Checkbutton(search_row, text="Only changed", variable=self.only_changed, command=self.update_hidden_items).pack(side="left", padx=(0, 4))
 
-        self.search_label = ttk.Label(self.top_bar,
-                                      width=10,
-                                      font=('Segoe UI', 14),
-                                      justify="center")
+        export_box = Frame(self.top_bar)
+        export_box.pack(side="right")
+        ttk.Label(export_box, text="3. Done?").pack(anchor="w")
+        self.export_button = ttk.Button(export_box, text="Export mod...", style="Accent.TButton", command=self.export_mod)
+        self.export_button.pack(pady=(2, 0))
+        Tooltip(self.export_button, "Makes a .zip for Arsenal or another mod manager")
+        import_box = Frame(self.top_bar)
+        import_box.pack(side="right", padx=8)
+        ttk.Label(import_box, text="").pack()
+        import_button = ttk.Button(import_box, text="Open a mod...", command=self.import_patch)
+        import_button.pack(pady=(2, 0))
+        Tooltip(import_button, "Continue with a mod that was made before: choose its .patch_0 file")
 
-        self.search_icon = ttk.Label(self.top_bar, font=('Arial', 20), text="\u2315")
-
-        self.search_label.pack(side="right", padx=1)
-        self.search_bar.pack(side="right", padx=1)
-        self.down_button.pack(side="right")
-        self.up_button.pack(side="right")
-        self.search_icon.pack(side="right", padx=4)
-
-        self.default_bg = "#333333"
-        self.default_fg = "#ffffff"
-        
-        self.window = PanedWindow(self.root, orient=HORIZONTAL, borderwidth=0, background="white")
-        self.window.config(sashwidth=8, sashrelief="raised", opaqueresize=False)
-        
-        self.top_bar.pack(side="top", fill='x')
+        self.window = PanedWindow(self.root, orient=HORIZONTAL, borderwidth=0)
+        self.window.config(sashwidth=6, sashrelief="flat", opaqueresize=False)
         
         self.progress_frame = ProgressFrame(self.root)
-        self.progress_frame.pack(side="bottom", fill='x')
+        self.progress_frame.pack(side="bottom", fill='x', padx=10, pady=(0, 4))
+        self.audio_player = AudioPlayerWindow(self.root, self.ui_queue, self.app_state.theme)
+        self.audio_player.frame.pack(side="bottom", fill="x")
         
-        self.window.pack(fill=BOTH)
+        self.window.pack(fill=BOTH, expand=True)
         
         self.search_results = []
         self.search_result_index = 0
@@ -1602,25 +1709,27 @@ class MainWindow:
         
         self.treeview_panel = Frame(self.window)
         self.scroll_bar = ttk.Scrollbar(self.treeview_panel, orient=VERTICAL)
-        self.treeview = ttk.Treeview(self.treeview_panel, columns=("type",), height=WINDOW_HEIGHT-100)
+        self.treeview = ttk.Treeview(self.treeview_panel, columns=("type", "length"))
         self.scroll_bar.pack(side="right", pady=8, fill="y", padx=(0, 10))
-        self.treeview.pack(side="right", padx=8, pady=8, fill="x", expand=True)
-        self.treeview.heading("#0", text="File")
-        self.treeview.column("#0", width=250)
-        self.treeview.column("type", width=100)
+        self.treeview.pack(side="right", padx=(8, 0), pady=8, fill="both", expand=True)
+        self.treeview.heading("#0", text="Sound")
+        self.treeview.column("#0", width=380)
+        self.treeview.column("type", width=120, stretch=False)
         self.treeview.heading("type", text="Type")
+        self.treeview.column("length", width=80, stretch=False, anchor="e")
+        self.treeview.heading("length", text="Length")
+        self.help_label = Label(self.treeview, justify="left", font=("Segoe UI", 11), text=HELP_TEXT)
+        self.treeview.bind("<Configure>", lambda event: self.help_label.configure(wraplength=min(560, max(200, event.width - 60))))
         self.treeview.configure(yscrollcommand=self.scroll_bar.set)
         self.treeview.bind("<<TreeviewSelect>>", self.show_info_window)
         self.treeview.bind("<Double-Button-1>", self.treeview_on_double_click)
         self.treeview.bind("<Return>", self.treeview_on_double_click)
         self.scroll_bar['command'] = self.treeview.yview
 
-        self.entry_info_panel = Frame(self.window, width=int(WINDOW_WIDTH/3))
+        self.entry_info_panel = Frame(self.window)
         self.entry_info_panel.pack(side="left", fill="both", padx=8, pady=8)
         
-        self.audio_info_panel = AudioSourceWindow(self.entry_info_panel,
-                                                  self.play_audio,
-                                                  self.check_modified)
+        self.audio_info_panel = AudioSourceWindow(self.entry_info_panel, self)
         self.event_info_panel = EventWindow(self.entry_info_panel,
                                             self.check_modified)
         self.string_info_panel = StringEntryWindow(self.entry_info_panel,
@@ -1631,17 +1740,8 @@ class MainWindow:
         self.track_info_panel = MusicTrackWindow(self.entry_info_panel, self.check_modified, self.play_audio)
         self.sequence_container_panel = SequenceContainerWindow(self.entry_info_panel, self.check_modified)
 
-        #temp_window = Toplevel(self.root)
-        self.audio_player = AudioPlayerWindow(self.top_bar)
-        self.audio_player.frame.pack()
-        self.audio_player.set_slider_callback(self.update_audio_slider)
-        # These are called from the audio thread
-        self.sound_handler.update_func = partial(self.ui_queue.call, self.audio_player.set_time)
-        self.sound_handler.start_func = self.audio_player.set_new_audio
-        self.audio_player.ui_queue = self.ui_queue
-                                                     
-        self.window.add(self.treeview_panel)
-        self.window.add(self.entry_info_panel)
+        self.window.add(self.treeview_panel, stretch="always", minsize=300)
+        self.window.add(self.entry_info_panel, width=520, minsize=420, stretch="never")
         
         self.root.title(f"Helldivers 2 Audio Modder {VERSION}")
         self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
@@ -1670,6 +1770,8 @@ class MainWindow:
         
         self.language_menu = Menu(self.options_menu, tearoff=0)
         self.options_menu.add_cascade(menu=self.language_menu, label="Game Text Language")
+        self.match_volume = tkinter.BooleanVar(self.root, self.app_state.match_volume)
+        self.options_menu.add_checkbutton(label="Make imported sounds as loud as the original", variable=self.match_volume, command=self.match_volume_changed)
         
         self.file_menu = Menu(self.menu, tearoff=0)
 
@@ -1679,7 +1781,7 @@ class MainWindow:
         self.tools_menu = Menu(self.menu, tearoff=0)
         if os.path.exists(GAME_FILE_LOCATION):
             self.load_archive_menu.add_command(
-                label="From HD2 Data Folder",
+                label="From HD2 Data Folder", accelerator="Ctrl+O",
                 command=lambda: self.load_archive(initialdir=self.app_state.game_data_path)
             )
         self.load_archive_menu.add_command(
@@ -1696,11 +1798,11 @@ class MainWindow:
 
         self.import_menu = Menu(self.menu, tearoff=0)
         self.import_menu.add_command(
-            label="Import Patch File",
+            label="Mod (.patch_0 file)",
             command=self.import_patch
         )
         self.import_menu.add_command(
-            label="Import Audio Files",
+            label="Sounds named after their ID",
             command=self.import_audio_files
         )
             
@@ -1722,7 +1824,8 @@ class MainWindow:
 
         self.file_menu.add_separator()
 
-        self.file_menu.add_command(label="Write Patch", command=self.write_patch)
+        self.file_menu.add_command(label="Export Mod (.zip)", accelerator="Ctrl+E", command=self.export_mod)
+        self.file_menu.add_command(label="Write Patch", accelerator="Ctrl+S", command=self.write_patch)
         self.file_menu.add_command(label="Write Separate Patches", command=self.write_separate_patches)
 
         self.file_menu.add_separator()
@@ -1782,6 +1885,7 @@ class MainWindow:
         self.root.bind("<Control-i>", self.on_ctrl_i)
         #self.root.bind("<Control-v>", self.on_ctrl_v)
         self.root.bind("<Control-n>", self.on_ctrl_n)
+        self.root.bind("<Control-e>", lambda event: self.export_mod())
         #self.root.bind("<Control-r>", self.on_ctrl_r)
         
         self.task_manager.set_progress_frame(self.progress_frame)
@@ -1790,6 +1894,7 @@ class MainWindow:
 
         self.root.resizable(True, True)
 
+        self.update_help()
         updates.check_in_background(VERSION, partial(self.ui_queue.call, self.update_available))
         #async_mainloop(self.root)
         self.root.mainloop()
@@ -1802,37 +1907,22 @@ class MainWindow:
         self.check_modified()
         showerror(parent=self.root, title=name, message=f"{name} did not finish:\n\n{describe_error(error)}\n\nThe details are in log.txt.")
 
-    def update_audio_slider(self, time):
-        self.sound_handler.seek(float(time))
-        self.audio_player.set_time(time, autoplay=False)
-
     def open_about_window(self):
-        image1 = PIL.Image.open(str(resource_path("support_me_on_kofi_blue.png"))).resize((164, 33))
-        ko_fi_image = PIL.ImageTk.PhotoImage(image1)
-        if self.app_state.theme == "dark_mode":
-            image1 = PIL.Image.open(str(resource_path("github-mark-white.png"))).resize((35, 35))
-        else:
-            image1 = PIL.Image.open(str(resource_path("github-mark.png"))).resize((35, 35))
-        github_image = PIL.ImageTk.PhotoImage(image1)
-        new_window = Toplevel(self.root)
-        new_window.resizable(False, False)
-        new_window.title("About")
-        frame = Frame(new_window)
-        frame.pack(fill="both", expand=True)
+        window = Toplevel(self.root)
+        window.resizable(False, False)
+        window.title("About")
+        window.transient(self.root)
+        frame = ttk.Frame(window)
+        frame.pack(padx=24, pady=20)
+        ttk.Label(frame, text=f"Helldivers 2 Audio Modder {VERSION}", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(frame, justify="left", text="Made by RaidingForPants (Evelyn), \u00a9 2025, MIT License.\n"
+                  "This version is a fork by IveConqueredAllTheChippy.\n\n"
+                  "Sounds are converted with wem-encoder by kamus1 and aoTuV,\nand played with the help of vgmstream.").pack(anchor="w", pady=(6, 12))
+        for text, url in (("Support the original author on Ko-fi", "https://ko-fi.com/raidinforpants"),
+                          ("The original tool", "https://github.com/RaidingForPants/hd2-audio-modder"),
+                          ("This version", f"https://github.com/{updates.REPOSITORY}")):
+            ttk.Button(frame, text=text, command=partial(webbrowser.open_new, url)).pack(fill="x", pady=2)
 
-        copyright_label = Label(frame, text = "Helldivers 2 Audio Modding Tool\n© 2025 RaidingForPants (Evelyn). MIT License.\n")
-        copyright_label.pack()
-
-        ko_fi_link = Label(frame, image=ko_fi_image, cursor="hand2")
-        ko_fi_link.image = ko_fi_image
-        ko_fi_link.pack(side="left")
-        ko_fi_link.bind("<Button-1>", lambda event: webbrowser.open_new("https://ko-fi.com/raidinforpants"))
-        github_link = Label(frame, image=github_image, cursor="hand2")
-        github_link.image = github_image
-        github_link.pack(side="left", padx=10)
-        github_link.bind("<Button-1>", lambda event: webbrowser.open_new("https://github.com/raidingforpants"))
-
-        
     def check_unsaved(self, message: str):
         if self.unsaved_changes:
             response = tkinter.messagebox.askyesno(title="Unsaved Changes", message=message)
@@ -1877,6 +1967,10 @@ class MainWindow:
         self.import_audio_files()
         
     def on_close(self):
+        if self.editor is not None:
+            self.editor.close()
+            if self.editor is not None:
+                return
         if self.check_unsaved("You have unsaved changes, are you sure you want to exit?"):
             self.task_manager.shutdown_async_tasks()
             self.observer.stop()
@@ -1899,7 +1993,7 @@ class MainWindow:
         text_scale = self.app_state.ui_scale
         row_scale = self.app_state.rowheight_scale
         style = ttk.Style()
-        style.configure("Treeview", rowheight=int(20*row_scale))
+        style.configure("Treeview", rowheight=int(24*row_scale))
         #style.configure('TButton', font=("Segoe UI", int(12*text_scale)))
         style.configure("Treeview.Heading", font=("Segoe UI", int(10*text_scale)))
         style.configure("Treeview", font=("Segoe UI", int(10*text_scale)))
@@ -2130,10 +2224,7 @@ class MainWindow:
             patch_files = [file for file in import_files if ".patch_" in os.path.basename(file)]
             for file in patch_files:
                 self.import_patch(file)
-            if os.path.exists(self.app_state.wwise_path):
-                audio_files = [file for file in import_files if os.path.splitext(file)[1].lower() in SUPPORTED_AUDIO_TYPES]
-            else:
-                audio_files = [file for file in import_files if os.path.splitext(file)[1].lower() == ".wem"]
+            audio_files = [file for file in import_files if os.path.splitext(file)[1].lower() in SUPPORTED_AUDIO_TYPES]
             if os.path.exists(os.path.join(self.app_state.rad_tools_path, RAD_TOOLS)):
                 video_files = [file for file in import_files if os.path.splitext(file)[1].lower() in SUPPORTED_VIDEO_TYPES]
             else:
@@ -2196,23 +2287,24 @@ class MainWindow:
         
     def set_theme(self):
         theme = self.app_state.theme
+        if theme not in PALETTES:
+            theme = self.app_state.theme = "super_earth"
         try:
-            if theme == "dark_mode":
-                self.root.tk.call("set_theme", "dark")
-                graphs_set_dark_mode()
-                self.window.configure(background="white")
-                self.treeview.tag_configure("modified", background=MainWindow.dark_mode_modified_bg, foreground=MainWindow.dark_mode_modified_fg)
-            elif theme == "light_mode":
-                self.root.tk.call("set_theme", "light")
-                graphs_set_light_mode()
-                self.window.configure(background="black")
-                self.treeview.tag_configure("modified", background=MainWindow.light_mode_modified_bg, foreground=MainWindow.light_mode_modified_fg)
+            self.root.tk.call("set_theme", {"dark_mode": "dark", "light_mode": "light"}.get(theme, theme))
         except Exception as e:
             logger.error(f"Error occurred when loading themes: {e}. Ensure azure.tcl and the themes folder are in the same folder as the executable")
-        self.workspace.column("#0", width=256+16)
-        self.treeview.column("#0", width=250)
-        self.treeview.column("type", width=100)
-        #self.check_modified()
+        if theme == "light_mode":
+            graphs_set_light_mode()
+        else:
+            graphs_set_dark_mode()
+        background, foreground = MainWindow.MODIFIED_COLORS[theme]
+        self.treeview.tag_configure("modified", background=background, foreground=foreground)
+        self.help_label.configure(background=self.root.cget("background"), foreground=PALETTES[theme]["text"])
+        self.window.configure(background=PALETTES[theme]["line"])
+        self.audio_player.wave.set_theme(theme)
+        self.audio_info_panel.set_theme(theme)
+        if self.editor is not None:
+            self.editor.wave.set_theme(theme)
 
     def render_workspace(self):
         """
@@ -2484,18 +2576,14 @@ class MainWindow:
         
     def import_audio_files(self):
 
-        if os.path.exists(self.app_state.wwise_path):
-            available_filetypes = [("Audio Files", " ".join(f"*{t}" for t in SUPPORTED_AUDIO_TYPES))]
-        else:
-            available_filetypes = [("Wwise Vorbis", "*.wem")]
-        files = filedialog.askopenfilenames(title="Choose files to import", filetypes=available_filetypes)
+        files = filedialog.askopenfilenames(title="Choose files to import", filetypes=AUDIO_FILE_TYPES)
         if not files:
             return
         file_dict = {file: [parse_filename(os.path.basename(file))] for file in files if parse_filename(os.path.basename(file))}
         skipped = [os.path.basename(file) for file in files if file not in file_dict]
         if skipped:
             showwarning(parent=self.root, title="Import", message="These files don't start with the ID of a sound, so there is nothing to replace. "
-                        "Right click a sound and choose \"Import audio\" to use them.\n\n" + "\n".join(skipped[:10]))
+                        "Right click a sound and choose \"Replace\" to use them.\n\n" + "\n".join(skipped[:10]))
         if not file_dict:
             return
         self.import_files(file_dict)
@@ -2514,7 +2602,8 @@ class MainWindow:
         
     @task
     def import_files_task(self, file_dict):
-        self.mod_handler.get_active_mod().import_files(file_dict)
+        self.mod_handler.get_active_mod().import_files(file_dict, use_wwise=self.app_state.use_wwise and os.path.exists(self.app_state.wwise_path),
+                                                       match_volume=self.app_state.match_volume)
         return file_dict
     
     @callback
@@ -2525,14 +2614,17 @@ class MainWindow:
 
     def init_workspace(self):
         self.workspace_panel = Frame(self.window)
-        self.window.add(self.workspace_panel)
-        self.workspace = ttk.Treeview(self.workspace_panel, height=WINDOW_HEIGHT - 100)
-        self.workspace.heading("#0", text="Workspace Folders")
-        self.workspace.column("#0", width=256+16)
+        self.window.add(self.workspace_panel, minsize=140, stretch="never")
+        self.workspace = ttk.Treeview(self.workspace_panel)
+        self.workspace.heading("#0", text="Your folders")
+        self.workspace.column("#0", width=230)
         self.workspace_scroll_bar = ttk.Scrollbar(self.workspace_panel, orient=VERTICAL)
         self.workspace_scroll_bar['command'] = self.workspace.yview
+        add_folder_button = ttk.Button(self.workspace_panel, text="Add a folder...", command=self.add_new_workspace)
+        add_folder_button.pack(side="bottom", fill="x", padx=10, pady=(0, 8))
+        Tooltip(add_folder_button, "Show a folder with your sounds here. Then drag files from it onto the sounds of the game.")
         self.workspace_scroll_bar.pack(side="right", pady=8, fill="y", padx=(0, 10))
-        self.workspace.pack(side="right", padx=8, pady=8, fill="x", expand=True)
+        self.workspace.pack(side="right", padx=(10, 0), pady=(8, 4), fill="both", expand=True)
         self.workspace_inodes: list[fileutil.INode] = []
         self.workspace_popup_menu = Menu(self.workspace, tearoff=0)
         self.workspace.configure(yscrollcommand=self.workspace_scroll_bar.set)
@@ -2553,17 +2645,17 @@ class MainWindow:
         self.archive_search = ArchiveSearch("{1} || {0}", 
                                             entries=entries,
                                             on_select_cb=self.on_archive_search_bar_return,
-                                            master=self.top_bar,
-                                            width=64)
+                                            master=self.archive_box,
+                                            width=46)
         categories = ["English", "Spanish, Castilian", "Spanish, Latin America", "French", "Italian", "German", "Japanese", "Portuguese", "Chinese"]
-        categories = [""] + categories
-        self.category_search = ttk.Combobox(self.top_bar,
+        categories = [ALL_LANGUAGES] + categories
+        self.category_search = ttk.Combobox(self.archive_box,
                                             state="readonly",
-                                            font=('Segoe UI', 10),
-                                            width=18, height=10,
+                                            width=17, height=10,
                                             values=categories) 
-        self.archive_search.pack(side="left", padx=4, pady=8)
-        self.category_search.pack(side="left", padx=4, pady=8)
+        self.category_search.set(ALL_LANGUAGES)
+        self.archive_search.pack(side="left")
+        self.category_search.pack(side="left", padx=(4, 0))
         self.category_search.bind("<<ComboboxSelected>>",
                                   self.on_category_search_bar_select)
 
@@ -2576,7 +2668,9 @@ class MainWindow:
         if self.name_lookup == None:
             soundbanks = []
         else:
-            category: str = self.category_search.get()
+            category = self.category_search.get()
+            if category == ALL_LANGUAGES:
+                category = ""
             self.archive_search.language = category
             soundbanks = self.name_lookup.query_soundbanks(language=category)
         entries: dict[str, LookupResult] = {
@@ -2587,16 +2681,16 @@ class MainWindow:
         self.category_search.selection_clear()
         
     def targeted_import(self, targets):
-        if os.path.exists(self.app_state.wwise_path):
-            available_filetypes = [("Audio Files", " ".join(f"*{t}" for t in SUPPORTED_AUDIO_TYPES))]
-        else:
-            available_filetypes = [("Wwise Vorbis", "*.wem")]
-        filename = askopenfilename(title="Select audio file to import", filetypes=available_filetypes)
-        if not filename or not os.path.exists(filename):
+        """
+        Several files take turns: with 3 files and 7 sounds, every file is used 2 or 3 times
+        """
+        files = filedialog.askopenfilenames(parent=self.root, title="Choose your sound" if len(targets) == 1 else "Choose one or more sounds, they take turns",
+                                            filetypes=AUDIO_FILE_TYPES)
+        if not files:
             return
-        file_dict = {filename: targets}
-        self.import_files(file_dict)
-        
+        file_dict = {file: targets[index::len(files)] for index, file in enumerate(files)}
+        self.import_files({file: file_targets for file, file_targets in file_dict.items() if file_targets})
+
     def remove_game_archive(self, archive_name):
         self.mod_handler.get_active_mod().remove_game_archive(archive_name)
         if self.selected_view.get() == "SourceView":
@@ -2621,7 +2715,6 @@ class MainWindow:
             all_audio = True
             for select in selects:
                 values = self.treeview.item(select, option="values")
-                assert(len(values) == 1)
                 if values[0] != "Audio Source":
                     all_audio = False
                     break
@@ -2674,12 +2767,15 @@ class MainWindow:
             #end updated by pito
             if all_audio:
                 self.right_click_menu.add_command(
-                    label="Import audio",
-                    command=lambda: self.targeted_import(targets=[int(self.treeview.item(select, option="tags")[0]) for select in selects])
+                    label="Replace...",
+                    command=lambda: self.targeted_import(targets=list(dict.fromkeys(int(self.treeview.item(select, option="tags")[0]) for select in selects)))
                 )
 
                 tags = self.treeview.item(selects[-1], option="tags")
                 self.right_click_id = int(tags[0])
+                
+                if is_single:
+                    self.right_click_menu.add_command(label="Edit...", command=lambda: self.edit_sound(int(tags[0])))
                 
                 self.right_click_menu.add_command(
                     label=("Dump As .wem" if is_single else "Dump Selected As .wem"),
@@ -2889,8 +2985,14 @@ class MainWindow:
         if missing:
             raise RuntimeError(f"{missing} of {len(file_ids)} sounds could not be converted.")
 
+    @staticmethod
+    def get_length(audio) -> str:
+        info = read_wem_info(audio.get_data())
+        return format_time(info.duration) if info is not None else ""
+
     def create_treeview_entry(self, entry, parent_item=""): #if HircEntry, add id of parent bank to the tags
         if entry is None: return
+        length = ""
         if isinstance(entry, GameArchive):
             tree_entry = self.treeview.insert(parent_item, END, tag=entry.name)
         else:
@@ -2916,8 +3018,9 @@ class MainWindow:
             name = f"{entry.get_id()}.text"
             entry_type = "Text Bank"
         elif isinstance(entry, AudioSource):
-            name = f"{entry.get_id()}.wem"
+            name = self.labels.display_name(entry.get_short_id(), f"{entry.get_id()}.wem")
             entry_type = "Audio Source"
+            length = self.get_length(entry)
         elif isinstance(entry, (wwise_hierarchy_154.TrackInfoStruct, wwise_hierarchy_140.TrackInfoStruct)):
             name = f"Event {entry.get_id()}"
             entry_type = "Event"
@@ -2941,7 +3044,7 @@ class MainWindow:
             name = f"Video {entry.file_id}"
             entry_type = "Bink Video"
         self.treeview.item(tree_entry, text=name)
-        self.treeview.item(tree_entry, values=(entry_type,))
+        self.treeview.item(tree_entry, values=(entry_type, length))
         return tree_entry
         
     def clear_search(self):
@@ -2951,7 +3054,9 @@ class MainWindow:
         self.search_text_var.set("")
             
     def create_hierarchy_view(self, new_game_archive=None):
+        self.show_hidden_items()
         self.clear_search()
+        self.ui_queue.call(self.update_help)
         sequence_sources = set()
         if new_game_archive is not None:
             archive_list = [new_game_archive]
@@ -2964,6 +3069,7 @@ class MainWindow:
             for bank in archive.wwise_banks.values():
                 sequence_sources.clear()
                 bank_entry = self.create_treeview_entry(bank, archive_entry)
+                self.treeview.item(bank_entry, open=len(archive.wwise_banks) == 1)
                 for hierarchy_entry in bank.hierarchy.entries.values():
                     if hierarchy_entry.hierarchy_type == HircType.MusicSegment:
                         segment_entry = self.create_treeview_entry(hierarchy_entry, bank_entry)
@@ -3006,7 +3112,9 @@ class MainWindow:
                 self.create_treeview_entry(video_source, archive_entry)
                 
     def create_source_view(self, new_game_archive=None):
+        self.show_hidden_items()
         self.clear_search()
+        self.ui_queue.call(self.update_help)
         existing_sources = set()
         if new_game_archive is not None:
             archive_list = [new_game_archive]
@@ -3019,6 +3127,7 @@ class MainWindow:
             for bank in archive.wwise_banks.values():
                 existing_sources.clear()
                 bank_entry = self.create_treeview_entry(bank, archive_entry)
+                self.treeview.item(bank_entry, open=len(archive.wwise_banks) == 1)
                 for hierarchy_entry in bank.hierarchy.get_sounds() + bank.hierarchy.get_music_tracks():
                     for source in hierarchy_entry.sources:
                         if source.plugin_id == VORBIS and source.source_id not in existing_sources:
@@ -3212,6 +3321,8 @@ class MainWindow:
                     tags = list(tags)
                     tags.remove("modified")
             self.treeview.item(i, tags=tags)
+            if isinstance(entry, AudioSource):
+                self.treeview.set(i, "length", self.get_length(entry))
         
     def get_all_treeview_items(self, tree, item=""):
         children = tree.get_children(item)
@@ -3236,6 +3347,7 @@ class MainWindow:
                     parents = []
                 self.check_modified(parents)
         else:
+            self.show_hidden_items()
             for item in self.get_all_treeview_items(self.treeview):
                 item_type = self.treeview.item(item, option="values")[0]
                 if item_type == "Archive File":
@@ -3262,6 +3374,7 @@ class MainWindow:
                 else: #HircEntry
                     entry = self.mod_handler.get_active_mod().get_hierarchy_entry(int(self.treeview.item(item, option="tags")[0]))
                     self.mark_modified(entry, item)
+            self.update_hidden_items()
         
     def dump_all_as_wem(self):
         self.kill_sound()
@@ -3285,12 +3398,156 @@ class MainWindow:
             self.dump_files_as_wav(file_ids, bank_folder)
         
     def play_audio(self, file_id: int, callback=None):
+        """
+        A negative ID plays the original of a changed sound
+        """
         audio = self.mod_handler.get_active_mod().get_audio_source(abs(file_id))
-        if file_id > 0:
-            self.audio_player.play_audio(audio.get_id(), audio.get_data())
+        name = self.labels.display_name(audio.get_short_id(), f"{audio.get_id()}.wem")
+        try:
+            if file_id > 0:
+                self.audio_player.play_audio(file_id, audio.get_data(), name)
+            else:
+                self.audio_player.play_audio(file_id, audio.data_old, f"{name}, original")
+        except (OSError, ValueError) as e:
+            showerror(parent=self.root, title="Play", message=str(e))
+
+    def set_sound_name(self, audio, name: str):
+        if " ".join(name.split()) == self.labels.get(audio.get_short_id()):
+            return
+        try:
+            self.labels.set(audio.get_short_id(), name)
+        except OSError as e:
+            showerror(parent=self.root, title="Name", message=f"The name could not be saved: {e}")
+            return
+        text = self.labels.display_name(audio.get_short_id(), f"{audio.get_id()}.wem")
+        for item in self.treeview.tag_has(audio.get_id()):
+            if self.treeview.item(item, option="values")[0] == "Audio Source":
+                self.treeview.item(item, text=text)
+        if self.audio_info_panel.audio is audio:
+            self.audio_info_panel.title_label.configure(text=text)
+
+    def edit_sound(self, sound_id: int):
+        if self.editor is not None:
+            self.editor.root.deiconify()
+            self.editor.root.lift()
+            showwarning(parent=self.editor.root, title="Sound editor", message="Close this sound first, then open the next one.")
+            return
+        audio = self.mod_handler.get_active_mod().get_audio_source(sound_id)
+        self.kill_sound()
+        try:
+            clip = AudioClip.decode(audio.get_data())
+            original = AudioClip.decode(audio.data_old) if audio.modified and audio.data_old != b"" else None
+        except (OSError, ValueError) as e:
+            showerror(parent=self.root, title="Sound editor", message=str(e))
+            return
+        mod = self.mod_handler.get_active_mod()
+
+        def apply(new_clip): # on the thread of the editor
+            wem = wem_encoder.encode_wem(new_clip)
+            self.ui_queue.call(self.set_edited_sound, mod, sound_id, wem)
+
+        self.editor = SoundEditor(self.root, self.labels.display_name(audio.get_short_id(), f"{audio.get_id()}.wem"), clip, original,
+                                  self.sound_handler, self.ui_queue, self.app_state.theme, apply, on_close=self.editor_closed)
+
+    def editor_closed(self):
+        self.editor = None
+
+    def set_edited_sound(self, mod, sound_id, wem):
+        if mod is not self.mod_handler.get_active_mod():
+            showwarning(parent=self.root, title="Sound editor", message="The sound belongs to a mod that was closed in the meantime.")
+            return
+        try:
+            mod.set_sound(wem, [sound_id])
+        except KeyError:
+            showwarning(parent=self.root, title="Sound editor", message="The sound is no longer open, so it could not be changed.")
+            return
+        self.check_modified()
+        self.show_info_window()
+
+    def save_sound(self, sound_id: int):
+        name = mod_package.safe_file_name(self.labels.get(sound_id) or str(self.mod_handler.get_active_mod().get_audio_source(sound_id).get_id()))
+        path = filedialog.asksaveasfilename(parent=self.root, title="Save as", initialfile=f"{name}.wav", defaultextension=".wav", filetypes=[("Wav audio", "*.wav")])
+        if not path:
+            return
+        data = bytes(self.mod_handler.get_active_mod().get_audio_source(sound_id).get_data())
+        self.task_manager.schedule(name="Saving sound", callback=None, task=task(lambda: AudioClip.decode(data).to_wav(path)))
+
+    def match_volume_changed(self):
+        self.app_state.match_volume = self.match_volume.get()
+
+    def choose_game_folder(self):
+        global GAME_FILE_LOCATION
+        path = cfg.select_game_data_path(self.root)
+        if not path:
+            return
+        GAME_FILE_LOCATION = self.app_state.game_data_path = path
+        self.app_state.save_config()
+        try:
+            slim_init(path)
+        except Exception:
+            logger.exception("Unable to initialize slim decompression module; game data path may be invalid")
+        self.no_game_button.destroy()
+        self.init_archive_search_bar()
+
+    def update_help(self):
+        if self.treeview.get_children() or self.hidden_items:
+            self.help_label.place_forget()
         else:
-            self.audio_player.play_audio(audio.get_id(), audio.data_old)
-        
+            self.help_label.place(relx=0.5, rely=0.45, anchor="center")
+
+    # --- only show changed entries
+
+    def show_hidden_items(self):
+        """
+        Has to be called before the tree is rebuilt, or the hidden items would stay in memory
+        """
+        for item, parent, index in reversed(self.hidden_items):
+            if self.treeview.exists(item):
+                self.treeview.move(item, parent, index)
+        self.hidden_items.clear()
+
+    def update_hidden_items(self):
+        self.show_hidden_items()
+        if not self.only_changed.get():
+            return
+
+        def is_changed(item) -> bool:
+            children = self.treeview.get_children(item)
+            changed = [is_changed(child) for child in children]
+            for index in range(len(children) - 1, -1, -1):
+                if not changed[index]:
+                    self.hidden_items.append((children[index], item, index))
+                    self.treeview.detach(children[index])
+            return any(changed) or self.treeview.tag_has("modified", item)
+
+        for item in self.treeview.get_children():
+            is_changed(item) # Archives stay visible, so it is clear that the filter hides something
+
+    def export_mod(self):
+        self.kill_sound()
+        mod = self.mod_handler.get_active_mod()
+        if not mod_package.has_changes(mod):
+            showwarning(parent=self.root, title="Export mod", message="Nothing was changed yet. Replace or edit a sound first.")
+            return
+        ExportWindow(self.root, self.app_state.last_mod, self.export_mod_to)
+
+    def export_mod_to(self, details: dict):
+        path = filedialog.asksaveasfilename(parent=self.root, title="Save the mod", initialfile=f"{mod_package.safe_file_name(details['name'])}.zip",
+                                            defaultextension=".zip", filetypes=[("Mod", "*.zip")])
+        if not path:
+            return
+        self.app_state.last_mod = details
+        mod = self.mod_handler.get_active_mod()
+        self.task_manager.schedule(name="Exporting mod", callback=partial(self.export_mod_finished, path),
+                                   task=task(partial(mod_package.write_package, mod, path, **details)))
+
+    @callback
+    def export_mod_finished(self, path, _):
+        self.reset_unsaved_changes()
+        tkinter.messagebox.showinfo(parent=self.root, title="Export mod", message=f"{os.path.basename(path)} is ready.\n\n"
+                                    "Add it in your mod manager (Arsenal, HD2 Mod Manager), then deploy. "
+                                    "To change it later, open the .patch_0 file inside it with \"Open a mod\".")
+
     def revert_audio(self, file_id):
         self.mod_handler.get_active_mod().revert_audio(file_id)
         
@@ -3302,8 +3559,7 @@ class MainWindow:
         self.reset_unsaved_changes()
 
     def kill_sound(self):
-        self.sound_handler.pause()
-        self.audio_player.play_button.configure(text="\u23f5")
+        self.audio_player.pause()
 
     def write_separate_patches(self):
         self.kill_sound()
@@ -3411,14 +3667,16 @@ class MainWindow:
         self.check_modified()
         self.show_info_window()
 
-def wwise_setup(app_state, show_warnings=False):
+def wwise_setup(app_state):
+    """
+    Wwise is optional, the program has its own encoder
+    """
+    if not app_state.use_wwise:
+        return
     if os.path.exists(app_state.wwise_path):
         env.WWISE_CLI = app_state.wwise_path
-    if show_warnings and not os.path.exists(app_state.wwise_path) and SYSTEM != "Linux":
-        logger.warning("Wwise installation not found. The only file type available for import is WEM.")
-        showwarning(title="Missing Plugin",
-                    message="Wwise installation not found. The only file type available for import is WEM.")
-
+    else:
+        showwarning(title="Wwise", message="Wwise was not found, so the built in encoder is used.")
     if os.path.exists(app_state.wwise_path) and not os.path.exists(DEFAULT_WWISE_PROJECT):
         try:
             process = subprocess.run([
@@ -3430,13 +3688,13 @@ def wwise_setup(app_state, show_warnings=False):
                 "--quiet",
             ])
             if process.returncode != 0:
-                logger.error("Error creating Wwise project. Audio import restricted to .wem files only")
+                logger.error("Error creating Wwise project. The built in encoder can still be used")
                 showwarning(title="Wwise Error",
-                            message="Error creating Wwise project. Audio import restricted to .wem files only")
+                            message="Error creating Wwise project. The built in encoder can still be used")
         except:
-            logger.error("Error creating Wwise project. Audio import restricted to .wem files only")
+            logger.error("Error creating Wwise project. The built in encoder can still be used")
             showwarning(title="Wwise Error",
-                        message="Error creating Wwise project. Audio import restricted to .wem files only")
+                        message="Error creating Wwise project. The built in encoder can still be used")
 
 
 def load_names_database() -> db.FriendlyNameLookup | None:
@@ -3500,11 +3758,15 @@ def main():
         showwarning(title="Missing Plugin", message="Cannot find vgmstream distribution! "
                     f"Audio playback is disabled. Ensure the {os.path.basename(os.path.dirname(VGMSTREAM))} folder is next to the program.")
 
-    wwise_setup(app_state, show_warnings=True)
+    if not wem_encoder.is_available():
+        logger.error(f"Cannot find the encoder at {wem_encoder.ENCODER}")
+        showwarning(title="Missing Plugin", message="The wem-encoder folder is missing next to the program, so only .wem files can be imported. "
+                    "Unpack the whole zip file again.")
+
+    wwise_setup(app_state)
 
     if not os.path.exists(GAME_FILE_LOCATION):
-        showwarning(title="Missing Game Data", message="No folder selected for Helldivers data folder."
-            " Audio archive search is disabled.")
+        logger.warning("No folder selected for the game data")
 
     lookup_store = load_names_database()
 

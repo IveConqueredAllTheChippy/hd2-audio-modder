@@ -3,6 +3,7 @@ import os
 import pyaudio
 import subprocess
 import struct
+import uuid
 import wave
 import copy
 import locale
@@ -1239,68 +1240,73 @@ class SoundHandler:
             self.playing = False
         
     def play_audio(self, sound_id: int, sound_data: bytearray, callback: Callable | None = None):
+        """
+        Play the contents of a .wem file
+        """
         if not os.path.exists(VGMSTREAM):
             return
         self.kill_sound()
-        self.callback = callback
-        if self.wave_file is not None:
-            self.wave_file.close()
-        if self.audio_process is not None:
-            self.audio_process.close()
-        if os.path.exists(self.audio_file):
-            try:
-                os.remove(self.audio_file)
-            except OSError:
-                pass
-        filename = f"temp{sound_id}"
-        if not os.path.isfile(f"{filename}.wav"):
-            with open(f'{os.path.join(TMP, filename)}.wem', 'wb') as f:
-                f.write(sound_data)
-            process = subprocess.run([VGMSTREAM, "-o", f"{os.path.join(TMP, filename)}.wav", f"{os.path.join(TMP, filename)}.wem"], stdout=subprocess.DEVNULL)
-            os.remove(f"{os.path.join(TMP, filename)}.wem")
-            if process.returncode != 0:
-                logger.error(f"Encountered error when converting {sound_id}.wem for playback")
-                self.callback = None
-                return
-            
+        name = os.path.join(TMP, f"temp{sound_id}_{uuid.uuid4().hex}")
+        with open(f"{name}.wem", 'wb') as f:
+            f.write(sound_data)
+        try:
+            process = subprocess.run([VGMSTREAM, "-i", "-o", f"{name}.wav", f"{name}.wem"], stdout=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        finally:
+            os.remove(f"{name}.wem")
+        if process.returncode != 0:
+            logger.error(f"Encountered error when converting {sound_id}.wem for playback")
+            raise ValueError("This sound could not be decoded.")
+        self.play_wave_file(sound_id, f"{name}.wav", callback)
+
+    def play_wave_file(self, sound_id, path: str, callback: Callable | None = None, update_func: Callable | None = None):
+        """
+        Play a .wav file, which is deleted afterwards.
+
+        callback: called when the sound ends or is replaced by another one
+        update_func: called with the position in seconds, instead of the one for all sounds
+        """
+        self.kill_sound()
         self.audio_id = sound_id
-        self.wave_file = wave.open(f"{os.path.join(TMP, filename)}.wav")
-        self.audio_file = f"{os.path.join(TMP, filename)}.wav"
+        self.audio_file = path
+        wave_file = self.wave_file = wave.open(path)
+        self.callback = callback
         self.frame_count = 0
         self.frame_count_timer = 0
-        self.max_frames = self.wave_file.getnframes()
-        if self.start_func is not None:
-            self.start_func(self.max_frames / self.wave_file.getframerate())
+        self.max_frames = wave_file.getnframes()
+        if update_func is None:
+            update_func = self.update_func
+            if self.start_func is not None:
+                self.start_func(self.max_frames / wave_file.getframerate())
         
-        def read_stream(
-            _, 
-            frame_count, 
-            __, 
-            ___
-        ):
-            data = self.wave_file.readframes(frame_count)
+        def read_stream(_, frame_count, __, ___):
+            data = wave_file.readframes(frame_count)
             if not data:
                 if self.callback is not None:
                     self.callback()
                 return (None, pyaudio.paComplete)
             self.frame_count += frame_count
             self.frame_count_timer += frame_count
-            if self.wave_file.getnchannels() > 2:
-                data = self.downmix_to_stereo(data, self.wave_file.getnchannels(), self.wave_file.getsampwidth(), frame_count)
+            if wave_file.getnchannels() > 2:
+                data = self.downmix_to_stereo(data, wave_file.getnchannels(), wave_file.getsampwidth(), frame_count)
             # PortAudio stops at a short block, so fill up the last one with silence
-            block_size = frame_count * min(self.wave_file.getnchannels(), 2) * self.wave_file.getsampwidth()
+            block_size = frame_count * min(wave_file.getnchannels(), 2) * wave_file.getsampwidth()
             data = data.ljust(block_size, b"\x00")
-            if self.update_func is not None and self.frame_count_timer > self.wave_file.getframerate() / 10:
+            if update_func is not None and self.frame_count_timer > wave_file.getframerate() / 30:
                 self.frame_count_timer = 0
-                self.update_func(self.frame_count / self.wave_file.getframerate())
+                update_func(min(self.frame_count, self.max_frames) / wave_file.getframerate())
             return (data, pyaudio.paContinue)
 
-        self.audio_process = self.audio.open(format=self.audio.get_format_from_width(self.wave_file.getsampwidth()),
-                channels = min(self.wave_file.getnchannels(), 2),
-                rate=self.wave_file.getframerate(),
-                output=True,
-                stream_callback=read_stream)
-        self.audio_file = f"{os.path.join(TMP, filename)}.wav"
+        try:
+            self.audio_process = self.audio.open(format=self.audio.get_format_from_width(wave_file.getsampwidth()),
+                    channels = min(wave_file.getnchannels(), 2),
+                    rate=wave_file.getframerate(),
+                    output=True,
+                    stream_callback=read_stream)
+        except OSError as e:
+            self.callback = None
+            wave_file.close()
+            os.remove(path)
+            raise OSError(f"The sound can't be played, because no speakers or headphones were found ({e}).")
         self.playing = True
 
     def toggle_play_pause(self):

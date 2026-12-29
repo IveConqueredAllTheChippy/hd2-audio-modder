@@ -11,7 +11,7 @@ import requests
 
 from log import logger
 
-REPOSITORY = "RaidingForPants/hd2-audio-modder"
+REPOSITORY = "IveConqueredAllTheChippy/hd2-audio-modder"
 NAMES_REPOSITORY = "RaidingForPants/helldivers_audio_db"
 TIMEOUT = 8
 
