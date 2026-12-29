@@ -101,8 +101,6 @@ class HircEntry:
     def reload_parent(self):
         try:
             self.parent = self.soundbanks[0].hierarchy.get_entry(self.get_parent_id())
-            if self.get_id() == 434245467:
-                print(self.parent)
         except KeyError:
             self.parent = None
 
@@ -2182,6 +2180,9 @@ class WwiseHierarchy_154:
         self.soundbank = soundbank # WwiseBank
         self.added_entries = {}
         self.removed_entries = {}
+        # Entries that have the same ID as an entry of another type (the Init bank
+        # has effects and buses like this), keyed by the entry they come after
+        self.colliding_entries: dict[int, list[HircEntry]] = {}
         
     def load(self, hierarchy_data: bytes | bytearray):
         self.entries.clear()
@@ -2189,10 +2190,16 @@ class WwiseHierarchy_154:
         reader.write(hierarchy_data)
         reader.seek(0)
         num_items = reader.uint32_read()
+        self.colliding_entries.clear()
+        previous_id = 0
         for _ in range(num_items):
             entry = HircEntryFactory.from_memory_stream(reader)
             entry.soundbanks.append(self.soundbank)
-            self.entries[entry.get_id()] = entry
+            if entry.get_id() in self.entries:
+                self.colliding_entries.setdefault(previous_id, []).append(entry)
+            else:
+                self.entries[entry.get_id()] = entry
+                previous_id = entry.get_id()
 
             self._categorized_entry(entry)
 
@@ -2216,14 +2223,14 @@ class WwiseHierarchy_154:
         if entry_id:
             self.get_entry(entry_id).revert_modifications()
         else:
-            for entry in self.removed_entries:
+            for entry in self.removed_entries.values():
                 self.entries[entry.hierarchy_id] = entry
+                entry.soundbanks.append(self.soundbank)
                 self.soundbank.lower_modified() # type: ignore
                 self._categorized_entry(entry)
             self.removed_entries.clear()
             for entry in self.added_entries.copy().values():
                 self.remove_entry(entry)
-                self.soundbank.lower_modified() # type: ignore
             for entry in self.get_entries():
                 entry.revert_modifications()
                 
@@ -2340,7 +2347,14 @@ class WwiseHierarchy_154:
             mixer.children = new_child_list
             mixer.size = mixer.size - 4*old_num_children + 4*new_child_list.numChildren
             
-        arr = [entry.get_data() for entry in self.entries.values()]
+        arr = []
+        for entry_id, entry in self.entries.items():
+            arr.append(entry.get_data())
+            for colliding_entry in self.colliding_entries.get(entry_id, []):
+                arr.append(colliding_entry.get_data())
+        for entry_id, colliding_entries in self.colliding_entries.items():
+            if entry_id not in self.entries:
+                arr += [entry.get_data() for entry in colliding_entries]
         
         for mixer in self.get_actor_mixers() + self.get_switches_container() + self.get_random_sequence_containers() + self.get_layer_containers() + self.get_music_switch_containers():
             mixer.children = old_child_lists[mixer.hierarchy_id]

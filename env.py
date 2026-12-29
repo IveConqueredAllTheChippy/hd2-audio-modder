@@ -60,10 +60,13 @@ match SYSTEM:
         VGMSTREAM = "vgmstream-macos/vgmstream-cli"
         FFMPEG = "ffmpeg"
         if os.path.exists("/Applications/Audiokinetic"):
-            match = next(pathlib.Path("/Applications/Audiokinetic").glob("Wwise*"))
+            match = next(pathlib.Path("/Applications/Audiokinetic").glob("Wwise*"), "")
             WWISE_CLI = os.path.join(match, 
                                      "Wwise.app/Contents/Tools/WwiseConsole.sh")
         SYS_CLIPBOARD = "pbcopy"
+
+if VGMSTREAM:
+    VGMSTREAM = os.path.join(DIR, VGMSTREAM)
 
 if not os.path.exists(WWISE_CLI):
     WWISE_CLI = ""

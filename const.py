@@ -34,6 +34,7 @@ DEFAULT_CONVERSION_SETTING = "Vorbis Quality High"
 SUPPORTED_AUDIO_TYPES = [".wem", ".wav", ".mp3", ".m4a", ".ogg"]
 SUPPORTED_VIDEO_TYPES = [".bk2", ".mp4", ".mov"]
 WWISE_SUPPORTED_SYSTEMS = ["Windows", "Darwin"]
+WWISE_TARGET_PLATFORM = "Windows"
 # [End]
 
 class HircType:

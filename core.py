@@ -273,17 +273,27 @@ class DummyBank:
             f.write(data)
 
 
+def get_rev_audio_media_id(custom_fx_data: bytes | bytearray) -> int:
+    plugin_param_size = int.from_bytes(custom_fx_data[13:17], byteorder="little")
+    return int.from_bytes(
+        custom_fx_data[19+plugin_param_size:23+plugin_param_size], byteorder="little"
+    )
+
+
 class WwiseBank:
     
     def __init__(self):
         self.bank_header: bytes = b""
         self.bank_misc_data: bytes = b""
+        self.bank_misc_data_before_hierarchy: bytes = b""
+        self.has_hierarchy_section: bool = True
         self.modified: bool = False
         self.dep: WwiseDep | None = None
         self.modified_count: int = 0
         self.hierarchy: WwiseHierarchy_154 | None = None
         self.content: list[int] = []
         self.media_index = None
+        self.unhandled_media: dict[int, bytes | bytearray] = {}
         self.file_id: int = 0
         
     def import_hierarchy(self, new_hierarchy: WwiseHierarchy_154):
@@ -331,71 +341,85 @@ class WwiseBank:
             return 0
             
     def generate(self, audio_sources) -> bytearray:
+        """
+        Rebuild the soundbank from the hierarchy information.
+
+        The media section follows the layout the game's own banks use: sorted by
+        media ID, with every file starting on a 16 byte boundary.
+        """
         if self.hierarchy == None:
             raise AssertionError(
                 f"No WwiseHierarchy is attach to WwiseBank {self.file_id}"
             )
 
-        data = bytearray()
-        data += self.bank_header
-        offset = 0
-        
-        #regenerate soundbank from the hierarchy information
-        
-        didx_array = []
-        data_array = []
-        
-        added_sources = set()
+        media: dict[int, bytes | bytearray] = {}
+        original_mem_sizes = []
 
-        entries: list[wwise_hierarchy_140.Sound | wwise_hierarchy_140.MusicTrack | wwise_hierarchy_154.Sound | wwise_hierarchy_154.MusicTrack] = self.hierarchy.get_sounds() + self.hierarchy.get_music_tracks()
-        for entry in entries:
-            for source in entry.sources:
-                if source.plugin_id == VORBIS:
-                    if self.media_index is None:
-                        continue
-                    if self.media_index and source.source_id not in self.media_index:
-                        continue
-                    try:
-                        audio = audio_sources[source.source_id]
-                    except KeyError as _:
-                        continue
-                    if source.stream_type == PREFETCH_STREAM and source.source_id not in added_sources:
-                        data_array.append(audio.get_data()[:source.mem_size])
-                        didx_array.append(struct.pack("<III", source.source_id, offset, source.mem_size))
-                        offset += source.mem_size
-                        added_sources.add(source.source_id)
-                    elif source.stream_type == BANK and source.source_id not in added_sources:
-                        data_array.append(audio.get_data())
-                        didx_array.append(struct.pack("<III", source.source_id, offset, audio.size))
-                        offset += audio.size
-                        added_sources.add(source.source_id)
-                elif source.plugin_id == REV_AUDIO:
-                    try:
-                        custom_fx_entry = self.hierarchy.entries[source.source_id]
-                        fx_data = custom_fx_entry.get_data()
-                        plugin_param_size = int.from_bytes(fx_data[13:17], byteorder="little")
-                        media_index_id = int.from_bytes(fx_data[19+plugin_param_size:23+plugin_param_size], byteorder="little")
-                        audio = audio_sources[media_index_id]
-                    except KeyError:
-                        continue
-                    if source.stream_type == BANK and source.source_id not in added_sources:
-                        data_array.append(audio.get_data())
-                        didx_array.append(struct.pack("<III", media_index_id, offset, audio.size))
-                        offset += audio.size
-                        added_sources.add(media_index_id)
-                        
-        if len(didx_array) > 0:
-            data += "DIDX".encode('utf-8') + (12*len(didx_array)).to_bytes(4, byteorder="little")
+        try:
+            for entry in self.hierarchy.get_sounds() + self.hierarchy.get_music_tracks():
+                for source in entry.sources:
+                    if source.plugin_id == VORBIS:
+                        if self.media_index is None or source.source_id not in self.media_index:
+                            continue
+                        audio = audio_sources.get(source.source_id)
+                        if audio is None:
+                            continue
+                        if source.stream_type == PREFETCH_STREAM:
+                            # A replacement can be shorter than the original prefetch
+                            data = audio.get_data()[:source.mem_size]
+                        elif source.stream_type == BANK:
+                            data = audio.get_data()
+                        else:
+                            continue
+                        media.setdefault(source.source_id, data)
+                        if source.mem_size != len(data):
+                            original_mem_sizes.append((source, source.mem_size))
+                            source.mem_size = len(data)
+                    elif source.plugin_id == REV_AUDIO and source.stream_type == BANK:
+                        media_id = self._get_rev_audio_media_id(source.source_id)
+                        audio = audio_sources.get(media_id)
+                        if audio is not None:
+                            media.setdefault(media_id, audio.get_data())
+
+            # Some banks only hold media for sounds that are in another bank
+            for media_id in self.media_index or []:
+                if media_id in media:
+                    continue
+                if media_id in audio_sources and audio_sources[media_id].stream_type == BANK:
+                    media[media_id] = audio_sources[media_id].get_data()
+                elif media_id in self.unhandled_media:
+                    # Not editable with this tool, but it must still be written back
+                    media[media_id] = self.unhandled_media[media_id]
+
+            hierarchy_section = self.hierarchy.get_data()
+        finally:
+            for source, mem_size in reversed(original_mem_sizes):
+                source.mem_size = mem_size
+
+        didx_array = []
+        data_section = bytearray()
+        for media_id in sorted(media):
+            data_section += bytes(-len(data_section) % 16)
+            didx_array.append(struct.pack("<III", media_id, len(data_section), len(media[media_id])))
+            data_section += media[media_id]
+
+        data = bytearray(self.bank_header)
+        if didx_array:
+            data += b"DIDX" + (12*len(didx_array)).to_bytes(4, byteorder="little")
             data += b"".join(didx_array)
-            data += "DATA".encode('utf-8') + sum([len(x) for x in data_array]).to_bytes(4, byteorder="little")
-            data += b"".join(data_array)
-            
-        hierarchy_section = self.hierarchy.get_data()
-        data += "HIRC".encode('utf-8') + len(hierarchy_section).to_bytes(4, byteorder="little")
-        data += hierarchy_section
+            data += b"DATA" + len(data_section).to_bytes(4, byteorder="little")
+            data += data_section
+        data += self.bank_misc_data_before_hierarchy
+        if self.has_hierarchy_section or self.hierarchy.entries:
+            data += b"HIRC" + len(hierarchy_section).to_bytes(4, byteorder="little")
+            data += hierarchy_section
         data += self.bank_misc_data
         return data
-        
+
+    def _get_rev_audio_media_id(self, custom_fx_id: int) -> int | None:
+        entry = self.hierarchy.entries.get(custom_fx_id)
+        return None if entry is None else get_rev_audio_media_id(entry.get_data())
+
 
 class WwiseStream:
 
@@ -499,11 +523,13 @@ class TextBank:
         self.file_id = 0
         self.entries = {}
         self.language = 0
+        self.header = b'\xae\xf3\x85\x3e\x01\x00\x00\x00'
         self.modified = False
         self.modified_count = 0
      
     def set_data(self, data: bytearray):
         self.entries.clear()
+        self.header = bytes(data[:8])
         num_entries = int.from_bytes(data[8:12], byteorder='little')
         self.language = int.from_bytes(data[12:16], byteorder='little')
         id_section_start = 16
@@ -514,12 +540,10 @@ class TextBank:
         for n in range(num_entries):
             entry = StringEntry()
             entry.parent = self
-            string_id = int.from_bytes(ids[4*n:+4*(n+1)], byteorder="little")
+            string_id = int.from_bytes(ids[4*n:4*(n+1)], byteorder="little")
             string_offset = int.from_bytes(offsets[4*n:4*(n+1)], byteorder="little")
             entry.string_id = string_id
-            stopIndex = string_offset + 1
-            while data[stopIndex] != 0:
-                stopIndex += 1
+            stopIndex = data.index(0, string_offset)
             entry.text = data[string_offset:stopIndex].decode('utf-8')
             self.entries[string_id] = entry
             
@@ -551,22 +575,23 @@ class TextBank:
                 old_string_entry.set_text(new_string_entry.get_text())
         
     def generate(self) -> bytearray:
-        stream = MemoryStream()
-        stream.write(b'\xae\xf3\x85\x3e\x01\x00\x00\x00')
-        stream.write(len(self.entries).to_bytes(4, byteorder="little"))
-        stream.write(self.language.to_bytes(4, byteorder="little"))
-        offset = 16 + 8*len(self.entries)
+        if not self.entries and not self.language:
+            # Empty text banks have no language field
+            return bytearray(self.header + bytes(4))
+        header = self.header + struct.pack("<II", len(self.entries), self.language)
+        ids = bytearray()
+        offsets = bytearray()
+        strings = bytearray()
+        strings_start = len(header) + 8*len(self.entries)
+        # Identical strings share one copy, as they do in the game's own files
+        written: dict[str, int] = {}
         for entry in self.entries.values():
-            stream.write(entry.get_id().to_bytes(4, byteorder="little"))
-        for entry in self.entries.values():
-            stream.write(offset.to_bytes(4, byteorder="little"))
-            initial_position = stream.tell()
-            stream.seek(offset)
-            text_bytes = entry.text.encode('utf-8') + b'\x00'
-            stream.write(text_bytes)
-            offset += len(text_bytes)
-            stream.seek(initial_position)
-        return stream.data
+            if entry.text not in written:
+                written[entry.text] = strings_start + len(strings)
+                strings += entry.text.encode('utf-8') + b'\x00'
+            ids += entry.get_id().to_bytes(4, byteorder="little")
+            offsets += written[entry.text].to_bytes(4, byteorder="little")
+        return bytearray(header) + ids + offsets + strings
         
     def get_id(self) -> int:
         return self.file_id
@@ -580,6 +605,48 @@ class TextBank:
             self.modified_count-=1
             if self.modified_count == 0:
                 self.modified = False
+
+def can_share_entry(existing_entry, new_entry) -> bool:
+    """
+    Banks that contain the same hierarchy entry share one object, so an edit
+    applies to all of them. Actions are the exception: a play action stores the
+    ID of the bank it is in, so the copies are not interchangeable.
+    """
+    if not isinstance(new_entry, (wwise_hierarchy_140.Action, wwise_hierarchy_154.Action)):
+        return True
+    return existing_entry.get_data() == new_entry.get_data()
+
+
+CONTAINER_TYPES = (
+    wwise_hierarchy_140.ActorMixer, wwise_hierarchy_140.SwitchContainer,
+    wwise_hierarchy_140.RandomSequenceContainer, wwise_hierarchy_140.LayerContainer,
+    wwise_hierarchy_140.MusicSwitchContainer,
+    wwise_hierarchy_154.ActorMixer, wwise_hierarchy_154.SwitchContainer,
+    wwise_hierarchy_154.RandomSequenceContainer, wwise_hierarchy_154.LayerContainer,
+    wwise_hierarchy_154.MusicSwitchContainer
+)
+
+
+def merge_children(existing_entry, new_entry):
+    """
+    Each bank only lists the children it contains itself, so the shared entry
+    needs the children of all of them. They are filtered again on save.
+    """
+    if not isinstance(new_entry, CONTAINER_TYPES) or not isinstance(existing_entry, CONTAINER_TYPES):
+        return
+    children = existing_entry.children.children
+    known = set(children)
+    missing = [child for child in new_entry.children.children if child not in known]
+    if not missing:
+        return
+    # The game keeps these lists sorted
+    keep_sorted = children == sorted(children)
+    children += missing
+    if keep_sorted:
+        children.sort()
+    existing_entry.children.numChildren += len(missing)
+    existing_entry.size += 4*len(missing)
+
 
 class GameArchive:
     
@@ -609,7 +676,9 @@ class GameArchive:
             return None
         toc_file = MemoryStream(toc_data)
         stream_file = MemoryStream(stream_data)
-        archive.load(toc_file, stream_file)
+        if not archive.load(toc_file, stream_file):
+            logger.error(f"{path} is not a Helldivers 2 archive")
+            return None
         return archive
         
     def get_wwise_streams(self) -> dict[int, WwiseStream]:
@@ -772,6 +841,7 @@ class GameArchive:
         self.hierarchy_entries.clear()
         
         media_index = MediaIndex()
+        wwise_deps: list[WwiseDep] = []
         
         self.magic      = toc_file.uint32_read()
         if self.magic != 0xF0000011: return False
@@ -819,14 +889,9 @@ class GameArchive:
                 for hirc_id, hirc_entry in hirc.entries.items():
                     if hirc_id in self.hierarchy_entries:
                         existing_entry = self.hierarchy_entries[hirc_id]
-                        # rearrange stuff
-                        if isinstance(hirc_entry, (wwise_hierarchy_140.ActorMixer, wwise_hierarchy_140.SwitchContainer, wwise_hierarchy_140.RandomSequenceContainer, wwise_hierarchy_140.LayerContainer, wwise_hierarchy_140.MusicSwitchContainer
-                                                   , wwise_hierarchy_154.ActorMixer, wwise_hierarchy_154.SwitchContainer, wwise_hierarchy_154.RandomSequenceContainer, wwise_hierarchy_154.LayerContainer, wwise_hierarchy_154.MusicSwitchContainer)):
-                            for child in hirc_entry.children.children:
-                                if child not in existing_entry.children.children:
-                                    existing_entry.children.children.append(child)
-                                    existing_entry.children.numChildren += 1
-                                    existing_entry.size += 4
+                        if not can_share_entry(existing_entry, hirc_entry):
+                            continue
+                        merge_children(existing_entry, hirc_entry)
                         existing_entry.soundbanks.append(entry)
                         replacements[hirc_id] = existing_entry
                     else:
@@ -844,10 +909,18 @@ class GameArchive:
                     entry.media_index = list(new_media_index.entries.keys())
                     media_index.load(bank.chunks["DIDX"], bank.chunks["DATA"])
                 
+                entry.has_hierarchy_section = "HIRC" in bank.chunks
                 entry.bank_misc_data = b''
+                before_hierarchy = entry.has_hierarchy_section
                 for chunk in bank.chunks.keys():
+                    if chunk == "HIRC":
+                        before_hierarchy = False
                     if chunk not in ["BKHD", "DATA", "DIDX", "HIRC"]:
-                        entry.bank_misc_data = entry.bank_misc_data + chunk.encode('utf-8') + len(bank.chunks[chunk]).to_bytes(4, byteorder='little') + bank.chunks[chunk]
+                        chunk_data = chunk.encode('utf-8') + len(bank.chunks[chunk]).to_bytes(4, byteorder='little') + bank.chunks[chunk]
+                        if before_hierarchy:
+                            entry.bank_misc_data_before_hierarchy += chunk_data
+                        else:
+                            entry.bank_misc_data += chunk_data
 
                 # create default dependency
                 dep = WwiseDep()
@@ -862,10 +935,7 @@ class GameArchive:
                 dep.file_id = toc_header.file_id
                 toc_file.seek(toc_header.toc_data_offset)
                 dep.from_memory_stream(toc_file)
-                try:
-                    self.wwise_banks[toc_header.file_id].dep = dep
-                except KeyError:
-                    pass
+                wwise_deps.append(dep)
             elif toc_header.type_id == TEXT_BANK: #string_entry
                 toc_file.seek(toc_header.toc_data_offset)
                 data = toc_file.read(toc_header.toc_data_size)
@@ -881,13 +951,33 @@ class GameArchive:
                 new_video_source.filepath = self.path
                 self.video_sources[new_video_source.file_id] = new_video_source
 
-        
+
+        # The order of the entries isn't guaranteed, so match these up at the end
+        for dep in wwise_deps:
+            if dep.file_id in self.wwise_banks:
+                self.wwise_banks[dep.file_id].dep = dep
+
         # Create all AudioSource objects
 
         self._create_all_audio_source_objects(media_index)
 
         # Construct list of audio sources in each bank
         self._book_keep_audio_sources_per_bank()
+
+        for bank in self.wwise_banks.values():
+            for media_id in bank.media_index or []:
+                audio = self.audio_sources.get(media_id)
+                if audio is None:
+                    bank.unhandled_media[media_id] = media_index.data[media_id]
+                    continue
+                if audio.stream_type != BANK:
+                    # Prefetch copy; only needed if no sound in this bank uses it
+                    bank.unhandled_media[media_id] = media_index.data[media_id]
+                elif not any(bank in getattr(parent, "soundbanks", []) for parent in audio.parents):
+                    # Replacing this audio has to mark the bank with the data as modified
+                    audio.parents.add(bank)
+
+        return True
 
     def _create_all_audio_source_objects(self, media_index: MediaIndex):
        for bank in self.wwise_banks.values():
@@ -996,15 +1086,7 @@ class GameArchive:
         media_index: MediaIndex,
     ) -> AudioSource | None:
         # TODO: This should be parsed and organized in the parsing phase
-        data = custom_fx_entry.get_data()
-        plugin_param_size = int.from_bytes(data[13:17], byteorder="little")
-
-        plugin_data_start = 19 + plugin_param_size
-        plugin_data_end = 23 + plugin_param_size
-
-        media_index_id = int.from_bytes(
-            data[plugin_data_start:plugin_data_end], byteorder="little"
-        )
+        media_index_id = get_rev_audio_media_id(custom_fx_entry.get_data())
         if media_index_id not in media_index.data:
             logger.warning(
                 f"There is no media index data associated with {media_index_id}"
@@ -1116,6 +1198,7 @@ class SoundHandler:
     
     def __init__(self, start_func = None, update_func = None):
         self.audio_process = None
+        self.callback: Callable | None = None
         self.wave_object = None
         self.audio_id = 0
         self.playing = False
@@ -1193,15 +1276,18 @@ class SoundHandler:
             __, 
             ___
         ):
-            self.frame_count += frame_count
-            self.frame_count_timer += frame_count
-            if self.frame_count > self.max_frames:
+            data = self.wave_file.readframes(frame_count)
+            if not data:
                 if self.callback is not None:
                     self.callback()
                 return (None, pyaudio.paComplete)
-            data = self.wave_file.readframes(frame_count)
+            self.frame_count += frame_count
+            self.frame_count_timer += frame_count
             if self.wave_file.getnchannels() > 2:
                 data = self.downmix_to_stereo(data, self.wave_file.getnchannels(), self.wave_file.getsampwidth(), frame_count)
+            # PortAudio stops at a short block, so fill up the last one with silence
+            block_size = frame_count * min(self.wave_file.getnchannels(), 2) * self.wave_file.getsampwidth()
+            data = data.ljust(block_size, b"\x00")
             if self.update_func is not None and self.frame_count_timer > self.wave_file.getframerate() / 10:
                 self.frame_count_timer = 0
                 self.update_func(self.frame_count / self.wave_file.getframerate())
@@ -1242,27 +1328,18 @@ class SoundHandler:
 
     def seek(self, time):
         if self.wave_file is not None:
-            new_frame = int(time*self.wave_file.getframerate())
+            new_frame = max(0, min(int(time*self.wave_file.getframerate()), self.wave_file.getnframes()))
             self.wave_file.setpos(new_frame)
             self.frame_count = new_frame
         
     def downmix_to_stereo(self, data: bytearray, channels: int, channel_width: int, frame_count: int) -> bytes:
-        if channel_width == 2:
-            arr = numpy.frombuffer(data, dtype=numpy.int16)
-            stereo_array = numpy.zeros(shape=(frame_count, 2), dtype=numpy.int16)
-        elif channel_width == 1:
-            arr = numpy.frombuffer(data, dtype=numpy.int8)
-            stereo_array = numpy.zeros(shape=(frame_count, 2), dtype=numpy.int8)
-        elif channel_width == 4:
-            arr = numpy.frombuffer(data, dtype=numpy.int32)
-            stereo_array = numpy.zeros(shape=(frame_count, 2), dtype=numpy.int32)
-        arr = arr.reshape((frame_count, channels)) # type: ignore
-
-        for index, frame in enumerate(arr):
-            stereo_array[index][0] = frame[0]  # type: ignore
-            stereo_array[index][1] = frame[1]  # type: ignore
-
-        return stereo_array.tobytes()  # type: ignore
+        """
+        Keep the first two channels. Works on raw bytes, so any sample width is fine.
+        """
+        frame_size = channels * channel_width
+        frames = len(data) // frame_size
+        arr = numpy.frombuffer(data, dtype=numpy.uint8, count=frames*frame_size)
+        return arr.reshape((frames, frame_size))[:, :2*channel_width].tobytes()
 
 class Mod:
 
@@ -1274,6 +1351,7 @@ class Mod:
         self.bank_count: dict[int, int] = {}
         self.audio_sources: dict[int, AudioSource] = {}
         self.audio_count: dict[int, int] = {}
+        self.resource_ids: dict[int, int] = {} # resource_id -> short_id, filled on demand
         self.text_banks: dict[int, TextBank] = {}
         self.text_count = {}
         self.video_sources: dict[int, VideoSource] = {}
@@ -1321,8 +1399,7 @@ class Mod:
                 continue
 
             tb = self.text_banks[tb_id]
-            replaced, _missing = tb.import_json(path)
-            total_replaced += replaced
+            total_replaced += tb.import_json(path)
             banks_processed += 1
 
         return banks_processed, total_replaced, missing_banks
@@ -1551,21 +1628,28 @@ class Mod:
         if not os.path.exists(output_folder) or not os.path.isdir(output_folder):
             raise OSError(f"Invalid output folder '{output_folder}'")
 
-        self.create_dummy_bank(file_ids, os.path.join(CACHE, "temp.bnk"))
+        if not file_ids:
+            return
 
-        process = subprocess.run([
-            VGMSTREAM, "-S", "0", "-o", os.path.join(output_folder, "?n.wav"), os.path.join(CACHE, "temp.bnk"),
-            ],
-            stdout=subprocess.DEVNULL,
-        )
-        
+        temp_bank = os.path.join(CACHE, "temp.bnk")
+        self.create_dummy_bank(file_ids, temp_bank)
+        try:
+            process = subprocess.run([
+                VGMSTREAM, "-S", "0", "-o", os.path.join(output_folder, "?n.wav"), temp_bank,
+                ],
+                stdout=subprocess.DEVNULL,
+            )
+        finally:
+            os.remove(temp_bank)
+
         if process.returncode != 0:
             logger.error(f"Encountered error when converting to .wav")
-        os.remove(os.path.join(CACHE, "temp.bnk"))
         
-        for audio_source in audio_sources:
-            if audio_source.get_resource_id() != 0:
-                os.rename(os.path.join(output_folder, f"{audio_source.get_short_id()}.wav"), os.path.join(output_folder, f"{audio_source.get_resource_id()}.wav"))
+        for file_id in file_ids:
+            audio_source = self.get_audio_source(int(file_id))
+            source_file = os.path.join(output_folder, f"{audio_source.get_short_id()}.wav")
+            if audio_source.get_resource_id() != 0 and os.path.exists(source_file):
+                os.replace(source_file, os.path.join(output_folder, f"{audio_source.get_resource_id()}.wav"))
 
     def dump_all_as_wem(self, output_folder: str = ""):
         """
@@ -1644,6 +1728,7 @@ class Mod:
             combined_game_archive.wwise_banks = self.wwise_banks
             combined_game_archive.wwise_streams = self.wwise_streams
             combined_game_archive.text_banks = self.text_banks
+            combined_game_archive.video_sources = self.video_sources
             combined_game_archive.to_file(output_folder)
         else:
             for game_archive in self.get_game_archives().values():
@@ -1658,8 +1743,13 @@ class Mod:
             return self.audio_sources[audio_id] #short_id
         except KeyError:
             pass
-        for source in self.audio_sources.values(): #resource_id
+        #resource_id
+        source = self.audio_sources.get(self.resource_ids.get(audio_id))
+        if source is not None and source.resource_id == audio_id:
+            return source
+        for source in self.audio_sources.values():
             if source.resource_id == audio_id:
+                self.resource_ids[audio_id] = source.short_id
                 return source
         raise KeyError(f"Cannot find audio source with id {audio_id}")
                 
@@ -1804,6 +1894,7 @@ class Mod:
                 self.video_count[key] -= 1
                 if self.video_count[key] == 0:
                     del self.video_sources[key]
+                    del self.video_count[key]
             
         for key in game_archive.wwise_banks.keys():
             if key in self.get_wwise_banks().keys():
@@ -1820,6 +1911,8 @@ class Mod:
                         for parent in parents:
                             if isinstance(parent, (wwise_hierarchy_154.HircEntry, wwise_hierarchy_140.HircEntry)) and key in [b.get_id() for b in parent.soundbanks]:
                                 audio.parents.remove(parent)
+                    for audio in self.audio_sources.values():
+                        audio.parents.discard(self.get_wwise_banks()[key])
                     del self.get_wwise_banks()[key]
                     del self.bank_count[key]
         for key, entry in game_archive.get_hierarchy_entries().items():
@@ -1903,13 +1996,10 @@ class Mod:
             if key in self.get_hierarchy_entries():
                 self.hierarchy_count[key] += 1
                 existing_entry = self.get_hierarchy_entry(key)
+                if not can_share_entry(existing_entry, entry):
+                    continue
                 replacements[key] = existing_entry
-                if isinstance(entry, (wwise_hierarchy_154.ActorMixer, wwise_hierarchy_140.ActorMixer)):
-                    for child in entry.children.children:
-                        if child not in existing_entry.children.children:
-                            existing_entry.children.children.append(child)
-                            existing_entry.children.numChildren += 1
-                            existing_entry.size += 4
+                merge_children(existing_entry, entry)
                 for bank in entry.soundbanks:
                     bank.hierarchy.entries[key] = existing_entry
                     if existing_entry.modified:
@@ -1935,6 +2025,14 @@ class Mod:
         for key in game_archive.wwise_banks.keys():
             if key in self.get_wwise_banks().keys():
                 self.bank_count[key] += 1
+                duplicate_bank = game_archive.wwise_banks[key]
+                loaded_bank = self.get_wwise_banks()[key]
+                for audio in game_archive.audio_sources.values():
+                    if duplicate_bank in audio.parents:
+                        audio.parents.remove(duplicate_bank)
+                        audio.parents.add(loaded_bank)
+                        if audio.modified:
+                            loaded_bank.raise_modified()
                 for audio_id in game_archive.wwise_banks[key].get_content():
                     try:
                         audio = self.get_audio_source(audio_id)
@@ -2012,6 +2110,9 @@ class Mod:
             logger.error(f"Error occured when loading {patch_file}: {e}.")
             logger.warning("Aborting load")
             return False
+
+        if patch_game_archive is None:
+            return False
                                 
         for new_audio in patch_game_archive.get_audio_sources().values():
             try:
@@ -2021,9 +2122,6 @@ class Mod:
             if (not old_audio.modified and new_audio.get_data() != old_audio.get_data()
                 or old_audio.modified and new_audio.get_data() != old_audio.data_old):
                 old_audio.set_data(new_audio.get_data())
-                sample_rate = int.from_bytes(new_audio.get_data()[24:28], byteorder="little")
-                num_samples = int.from_bytes(new_audio.get_data()[44:48], byteorder="little")
-                len_ms = num_samples * 1000 / sample_rate
                 for item in old_audio.parents:
                     if isinstance(item, (wwise_hierarchy_140.MusicTrack, wwise_hierarchy_154.MusicTrack)):
                         pass
@@ -2051,6 +2149,16 @@ class Mod:
                                 break
                         item.set_data(track_info=tracks)
                         '''
+
+        # Banks without a hierarchy of their own only hold media for other banks
+        for bank in patch_game_archive.get_wwise_banks().values():
+            for media_id, data in bank.unhandled_media.items():
+                old_audio = self.audio_sources.get(media_id)
+                if old_audio is None or old_audio.stream_type != BANK:
+                    continue
+                original = old_audio.data_old if old_audio.modified else old_audio.get_data()
+                if data != original:
+                    old_audio.set_data(data)
 
         if import_hierarchy:
             for bank in patch_game_archive.get_wwise_banks().values():
@@ -2143,7 +2251,9 @@ class Mod:
                 if value.modified:
                     patch_game_archive.video_sources[key] = value
 
-            patch_game_archive.to_file(output_folder)
+            if (patch_game_archive.wwise_streams or patch_game_archive.wwise_banks
+                or patch_game_archive.text_banks or patch_game_archive.video_sources):
+                patch_game_archive.to_file(output_folder)
 
     def write_patch(self, output_folder: str = "", output_filename: str = ""):
         """
@@ -2227,7 +2337,6 @@ class Mod:
                     total_samples = float(int.from_bytes(audio_data[44:48], byteorder="little"))
                     len_ms = total_samples * 1000 / sample_rate
                 except Exception as e:
-                    print(e)
                     logger.warning(f"Failed to get duration info for {filepath}!")
                     have_length = False
                     length_import_failed = True
@@ -2241,10 +2350,9 @@ class Mod:
                             for item in audio.parents:
                                 if isinstance(item, (wwise_hierarchy_140.MusicTrack, wwise_hierarchy_154.MusicTrack)):
                                     if item.parent == None:
-                                        raise AssertionError(
-                                            f"Music track {item.hierarchy_id} does not have"
-                                            " a parent!"
-                                        )
+                                        logger.warning(f"Music track {item.hierarchy_id} does not have a parent!")
+                                        length_import_failed = True
+                                        continue
                                     item.parent.set_data(duration=len_ms, entry_marker=0, exit_marker=len_ms)
                                     tracks = copy.deepcopy(item.track_info)
                                     for t in tracks:
@@ -2262,7 +2370,7 @@ class Mod:
         error_message = ""
                                 
         if length_import_failed:
-            error_message += "Failed to set track duration for some audio sources."
+            error_message += "Failed to set track duration for some audio sources. "
             
         if wrong_file_format:
             error_message += "Some audio was not the correct format. If using Wwise, ensure your Conversion Setting format is set to Vorbis. "
@@ -2273,18 +2381,23 @@ class Mod:
         if error_message:
             raise RuntimeError(error_message)
     
-    def create_external_sources_list(self, sources: list[str], conversion_setting: str = DEFAULT_CONVERSION_SETTING) -> str:
+    def create_external_sources_list(self, sources: list[str], conversion_setting: str = DEFAULT_CONVERSION_SETTING,
+                                     destinations: dict[str, str] | None = None) -> str:
         root = etree.Element("ExternalSourcesList", attrib={
             "SchemaVersion": "1",
             "Root": __file__
         })
         file = etree.ElementTree(root)
         for source in sources:
-            etree.SubElement(root, "Source", attrib={
-                "Path": source,
+            attrib = {
+                "Path": os.path.abspath(source),
                 "Conversion": conversion_setting,
-                "Destination": os.path.basename(source)
-            })
+            }
+            if destinations is not None:
+                attrib["Destination"] = destinations[source]
+            else:
+                attrib["Destination"] = os.path.basename(source)
+            etree.SubElement(root, "Source", attrib=attrib)
         file.write(os.path.join(TMP, "external_sources.wsources"))
         
         return os.path.join(TMP, "external_sources.wsources")
@@ -2305,12 +2418,15 @@ class Mod:
         if len(wavs) <= 0:
             return
             
-        source_list = self.create_external_sources_list(list(wavs.keys()))
-
         if SYSTEM not in WWISE_SUPPORTED_SYSTEMS:
             raise NotImplementedError(
                 "The current operating system does not support this feature"
             )
+
+        # Files in different folders can have the same name, so number the outputs
+        destinations = {source: f"import_{index}.wem" for index, source in enumerate(wavs)}
+        source_list = self.create_external_sources_list(list(wavs.keys()), destinations=destinations)
+
         process = subprocess.run([
             env.WWISE_CLI,
             "migrate",
@@ -2321,13 +2437,14 @@ class Mod:
         if process.returncode != 0:
             raise Exception("Non-zero return code in Wwise project migration")
         
-        convert_dest = os.path.join(TMP, SYSTEM)
+        # Wwise names the folder after the target platform, not the host system
+        convert_dest = os.path.join(TMP, WWISE_TARGET_PLATFORM)
         
         process = subprocess.run([
             env.WWISE_CLI,
             "convert-external-source",
             wwise_project,
-            "--platform", "Windows",
+            "--platform", WWISE_TARGET_PLATFORM,
             "--source-file",
             source_list,
             "--output",
@@ -2337,20 +2454,20 @@ class Mod:
         if process.returncode != 0:
             raise Exception("Non-zero return code in Wwise source conversion")
         
-        wems = {os.path.join(convert_dest, f"{os.path.splitext(os.path.basename(filepath))[0]}.wem"): targets for filepath, targets in wavs.items()}
+        wems = {os.path.join(convert_dest, destinations[filepath]): targets for filepath, targets in wavs.items()}
+        missing = [filepath for filepath in wavs if not os.path.exists(os.path.join(convert_dest, destinations[filepath]))]
 
-        self.import_wems(wems)
-        
-        for wem in wems.keys():
-            try:
-                os.remove(wem)
-            except OSError as err:
-                logger.error(err)
-                
         try:
-            os.remove(source_list)
-        except OSError as err:
-            logger.error(err)
+            self.import_wems(wems)
+        finally:
+            for temp_file in [*wems, source_list]:
+                try:
+                    os.remove(temp_file)
+                except OSError as err:
+                    logger.error(err)
+
+        if missing:
+            raise RuntimeError("Wwise could not convert: " + ", ".join(os.path.basename(f) for f in missing) + ".")
             
     def import_files(self, file_dict: dict[str, list[int]]):
         patches = [file for file in file_dict.keys() if "patch" in os.path.splitext(file)[1]]
@@ -2374,22 +2491,33 @@ class Mod:
                         del wems[wem]
 
         temp_files = []
-        for file in others.keys():
-            subprocess.run([VGMSTREAM, "-o", f"{os.path.join(TMP, os.path.splitext(os.path.basename(file))[0])}.wav", file], stdout=subprocess.DEVNULL).check_returncode()
-            wavs[f"{os.path.join(TMP, os.path.splitext(os.path.basename(file))[0])}.wav"] = others[file]
-            temp_files.append(f"{os.path.join(TMP, os.path.splitext(os.path.basename(file))[0])}.wav")
-        
-        for patch in patches:
-            self.import_patch(patch_file=patch)
-        if len(wems) > 0:
-            self.import_wems(wems)
-        if len(wavs) > 0:
-            self.import_wavs(wavs)
-        for file in temp_files:
-            try:
-                os.remove(file)
-            except OSError as err:
-                logger.error(err)
+        failed = []
+        try:
+            for index, file in enumerate(others):
+                temp_file = os.path.join(TMP, f"decoded_{index}.wav")
+                process = subprocess.run([VGMSTREAM, "-o", temp_file, file], stdout=subprocess.DEVNULL)
+                if process.returncode != 0:
+                    failed.append(file)
+                    continue
+                wavs[temp_file] = others[file]
+                temp_files.append(temp_file)
+            
+            for patch in patches:
+                if not self.import_patch(patch_file=patch):
+                    failed.append(patch)
+            if len(wems) > 0:
+                self.import_wems(wems)
+            if len(wavs) > 0:
+                self.import_wavs(wavs)
+        finally:
+            for file in temp_files:
+                try:
+                    os.remove(file)
+                except OSError as err:
+                    logger.error(err)
+
+        if failed:
+            raise RuntimeError("Unable to read: " + ", ".join(os.path.basename(f) for f in failed) + ".")
         
 class ModHandler:
     
