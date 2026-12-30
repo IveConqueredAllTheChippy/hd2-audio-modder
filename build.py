@@ -67,6 +67,7 @@ def main():
     for file in ("azure.tcl", "icon.ico", "LICENSE", "THIRD_PARTY.md", "README.md"):
         shutil.copy(os.path.join(ROOT, file), folder)
     shutil.copytree(os.path.join(ROOT, "theme"), os.path.join(folder, "theme"), dirs_exist_ok=True)
+    shutil.copytree(os.path.join(ROOT, "data"), os.path.join(folder, "data"), dirs_exist_ok=True)
     add_encoder(os.path.join(folder, "wem-encoder"))
     add_vgmstream(folder)
     system = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}[platform.system()]

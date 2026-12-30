@@ -1,6 +1,7 @@
 import copy
 import os
 import subprocess
+import csv
 import struct
 import time
 import tkinter
@@ -54,6 +55,8 @@ from slim import slim_init
 import wem_encoder
 import mod_package
 from audio_clip import AudioClip, read_wem_info
+from event_panel import ClipCache, SoundEventWindow
+from sound_events import SOUND_ROWS_HEADER, BankEvents, name_of, sound_rows
 from editor import SoundEditor, Tooltip
 from labels import SoundLabels
 from waveform import PALETTES, WaveformView, format_time
@@ -63,7 +66,7 @@ import sys #added by pito
 
 WINDOW_WIDTH = 1480
 WINDOW_HEIGHT = 848
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 ICON = os.path.join(DIR, "icon.ico")
 
 AUDIO_FILE_TYPES = [("Sounds", " ".join(f"*{extension}" for extension in SUPPORTED_AUDIO_TYPES))]
@@ -986,6 +989,9 @@ class AudioSourceWindow:
         ttk.Button(self.gain_frame, text="Set", command=self.apply_changes).pack(side="left", padx=6)
         Tooltip(self.gain_prop_entry, "0 is normal. 6 is about twice as loud, -6 about half.")
 
+        self.uses_frame = Frame(self.frame)
+        self.uses_frame.pack(fill="x", pady=(14, 0))
+
         self.parent_text_box = Text(self.frame, font=('Segoe UI', 9), height=8, highlightthickness=0, borderwidth=0)
         self.parent_text_box.bind("<1>", lambda event: self.parent_text_box.focus_set())
         self.parent_text_box.configure(state="disabled")
@@ -1006,6 +1012,7 @@ class AudioSourceWindow:
         self.audio = audio
         self.name_var.set(self.window.labels.get(audio.get_short_id()))
         self.reload_widgets()
+        show_uses(self.uses_frame, self.window, self.window.uses_of(audio.get_short_id()), "sound")
 
         details = []
         parents = self.get_parents()
@@ -1117,9 +1124,28 @@ class AudioSourceWindow:
         self.window.check_modified(parents + [self.audio])
         self.reload_widgets()
 
+def show_uses(frame, window, uses, what: str):
+    """
+    Which events of the game play a sound or sequence, as links
+    """
+    for child in frame.winfo_children():
+        child.destroy()
+    ttk.Label(frame, text="The game plays it for" if uses else f"No event of the open sound banks plays this {what}").pack(anchor="w")
+    for event, layer in uses[:6]:
+        facts = [f"layer {event.layers.index(layer) + 1} of {len(event.layers)}" if len(event.layers) > 1 else "",
+                 f"1 of {len(layer.sources)} variations" if len(layer.sources) > 1 else "", f"heard up to {layer.reach:g} m" if layer.reach else "",
+                 layer.describe_conditions()]
+        link = ttk.Label(frame, text=event.name, cursor="hand2", font=("Segoe UI", 10, "underline"))
+        link.pack(anchor="w", pady=(4, 0))
+        link.bind("<Button-1>", lambda _, event=event, layer=layer: window.show_in_tree(event, layer if what == "sequence" else None))
+        ttk.Label(frame, text=", ".join(filter(None, facts)), font=("Segoe UI", 9), wraplength=480, justify="left").pack(anchor="w")
+    if len(uses) > 6:
+        ttk.Label(frame, text=f"and {len(uses) - 6} more events").pack(anchor="w", pady=(4, 0))
+
 class SequenceContainerWindow:
-    def __init__(self, parent, update_modified):
+    def __init__(self, parent, update_modified, window):
         self.frame = Frame(parent)
+        self.window = window
         self.update_modified = update_modified
         self.advSettings = None
         self.props = None
@@ -1134,12 +1160,15 @@ class SequenceContainerWindow:
         self.fake_image = tkinter.PhotoImage(width=1, height=1)
         self.add_gain_button = ttk.Button(self.frame, text="Add Make Up Gain", command=self.add_gain)
         self.revert_button = ttk.Button(self.frame, text="Undo changes", command=self.revert)
-        self.title_label = ttk.Label(self.frame, text="Info for ", font=('Segoe UI', 14))
+        self.title_label = ttk.Label(self.frame, font=('Segoe UI', 14, "bold"))
         self.gain_label = ttk.Label(self.frame, text="Make Up Gain (db)", font=('Segoe UI', 12))
-        self.title_label.pack()
+        self.title_label.pack(anchor="w")
+        self.uses_frame = Frame(self.frame)
+        self.uses_frame.pack(side="bottom", fill="x", pady=(14, 0))
 
     def set_container(self, container):
-        self.title_label.configure(text=f"Info for Sequence Container {container.get_id()}")
+        self.title_label.configure(text=f"Sequence {container.get_id()}")
+        show_uses(self.uses_frame, self.window, self.window.uses_of_entry(container.get_id()), "sequence")
 
         self.playlistSettings = container.playListSetting
         self.baseParam = copy.deepcopy(container.baseParam)
@@ -1554,6 +1583,17 @@ class ArchiveSearch(ttk.Entry):
         self.entries = entries
         self.delete(0, tkinter.END)
         
+def decimal_comma() -> bool:
+    """
+    Whether spreadsheets of this computer's region expect 1,5 and a semicolon between columns
+    """
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\International") as key:
+            return winreg.QueryValueEx(key, "sDecimal")[0] == ","
+    except (ImportError, OSError):
+        return False
+
 def callback(func):
     """
     Marks a function that runs on the interface thread when a task is done
@@ -1585,9 +1625,12 @@ class AudioPlayerWindow:
     def is_loaded(self) -> bool:
         return self.sound is not None and self.sound_handler.audio_id == self.sound[0] and self.sound_handler.audio_process is not None
 
-    def play_audio(self, sound_id, sound_data: bytes | bytearray, name: str, start: float = 0.0):
+    def is_playing(self, sound_id) -> bool:
+        return self.is_loaded and self.sound[0] == sound_id and self.sound_handler.playing
+
+    def play_audio(self, sound_id, sound_data: bytes | bytearray | AudioClip, name: str, start: float = 0.0):
         if self.sound is None or self.sound[1] is not sound_data or self.clip is None:
-            self.clip = AudioClip.decode(sound_data)
+            self.clip = sound_data if isinstance(sound_data, AudioClip) else AudioClip.decode(sound_data)
             self.wave.set_clip(self.clip)
         self.sound = (sound_id, sound_data, name)
         path = os.path.join(TMP, f"play_{uuid.uuid4().hex}.wav")
@@ -1643,9 +1686,9 @@ ALL_LANGUAGES = "All languages"
 
 HELP_TEXT = """How to make a sound mod
 
-1. Type the name of a weapon, vehicle or voice at the top left and choose it from the list. Its sounds appear here. Double click one to listen to it.
+1. Type the name of a weapon, vehicle or voice at the top left and choose it from the list. What the game plays appears here by event, for example "fire" or "reload". Double click an event to hear it like in the game, or a sound to hear only that one.
 
-2. Click the sound you want to change. On the right you can edit it or replace it with your own file (.wav, .mp3, .ogg, .flac, .m4a). You can also drop a file on a sound.
+2. Click what you want to change. On the right you can edit a sound, or replace it with your own file (.wav, .mp3, .ogg, .flac, .m4a). For an event you can replace all of its sounds at once. You can also drop a file on it.
 
 3. Press "Export mod" and install the .zip with your mod manager.
 
@@ -1689,6 +1732,8 @@ class MainWindow:
         self.file_upload_window = None
         self.options_window = None
         self.labels = SoundLabels()
+        self.bank_events: dict[int, tuple[WwiseBank, BankEvents]] = {}
+        self.clip_cache = ClipCache(self.get_sound_data)
         self.editor: SoundEditor | None = None
         self.hidden_items = [] # (item, parent, index) while only changed entries are shown
         
@@ -1719,7 +1764,7 @@ class MainWindow:
 
         search_box = Frame(self.top_bar)
         search_box.pack(side="left")
-        ttk.Label(search_box, text="2. Search in what is open (ID or your own name)").pack(anchor="w")
+        ttk.Label(search_box, text="2. Search in what is open (event, ID or your own name)").pack(anchor="w")
         search_row = Frame(search_box)
         search_row.pack(anchor="w", pady=(2, 0))
         self.search_bar = ttk.Entry(search_row, textvariable=self.search_text_var, width=28)
@@ -1764,14 +1809,16 @@ class MainWindow:
         
         self.treeview_panel = Frame(self.window)
         self.scroll_bar = ttk.Scrollbar(self.treeview_panel, orient=VERTICAL)
-        self.treeview = ttk.Treeview(self.treeview_panel, columns=("type", "length"))
+        self.treeview = ttk.Treeview(self.treeview_panel, columns=("type", "length", "info"), displaycolumns=("info", "length", "type"))
         self.scroll_bar.pack(side="right", pady=8, fill="y", padx=(0, 10))
         self.treeview.pack(side="right", padx=(8, 0), pady=8, fill="both", expand=True)
         self.treeview.heading("#0", text="Sound")
-        self.treeview.column("#0", width=380)
-        self.treeview.column("type", width=135, stretch=False)
+        self.treeview.column("#0", width=300, minwidth=150)
+        self.treeview.column("info", width=185, minwidth=80)
+        self.treeview.heading("info", text="What it is for")
+        self.treeview.column("type", width=95, stretch=False)
         self.treeview.heading("type", text="Type")
-        self.treeview.column("length", width=80, stretch=False, anchor="e")
+        self.treeview.column("length", width=68, stretch=False, anchor="e")
         self.treeview.heading("length", text="Length")
         self.help_label = Label(self.treeview, justify="left", font=("Segoe UI", 11), text=HELP_TEXT)
         self.treeview.bind("<Configure>", lambda event: self.help_label.configure(wraplength=min(560, max(200, event.width - 60))))
@@ -1793,7 +1840,8 @@ class MainWindow:
                                                      self.check_modified)
                                                      
         self.track_info_panel = MusicTrackWindow(self.entry_info_panel, self.check_modified, self.play_audio)
-        self.sequence_container_panel = SequenceContainerWindow(self.entry_info_panel, self.check_modified)
+        self.sequence_container_panel = SequenceContainerWindow(self.entry_info_panel, self.check_modified, self)
+        self.sound_event_panel = SoundEventWindow(self.entry_info_panel, self)
 
         self.window.add(self.treeview_panel, stretch="always", minsize=300)
         self.window.add(self.entry_info_panel, width=520, minsize=420, stretch="never")
@@ -1807,10 +1855,11 @@ class MainWindow:
         self.menu = Menu(self.root, tearoff=0)
         
         self.selected_view = StringVar()
-        self.selected_view.set("SourceView")
+        self.selected_view.set(self.app_state.view if self.app_state.view in ("EventView", "SourceView", "HierarchyView") else "EventView")
         self.view_menu = Menu(self.menu, tearoff=0)
-        self.view_menu.add_radiobutton(label="Sources", variable=self.selected_view, value="SourceView", command=self.create_source_view)
-        self.view_menu.add_radiobutton(label="Hierarchy", variable=self.selected_view, value="HierarchyView", command=self.create_hierarchy_view)
+        self.view_menu.add_radiobutton(label="Events (what the sounds are for)", variable=self.selected_view, value="EventView", command=self.view_selected)
+        self.view_menu.add_radiobutton(label="Hierarchy (sequences)", variable=self.selected_view, value="HierarchyView", command=self.view_selected)
+        self.view_menu.add_radiobutton(label="Sources (every sound once)", variable=self.selected_view, value="SourceView", command=self.view_selected)
         
         self.selected_language = StringVar()
         self.options_menu = Menu(self.menu, tearoff=0)
@@ -1900,6 +1949,7 @@ class MainWindow:
             self.dump_menu.add_command(label="Dump all as .wav", command=self.dump_all_as_wav)
         self.dump_menu.add_command(label="Dump all as .wem", command=self.dump_all_as_wem)
 
+        self.tools_menu.add_command(label="Sound List as Spreadsheet (.csv)", command=self.export_sound_list)
         self.tools_menu.add_command(label="Batch Migrate Patch Files", command=self.batch_migrate_patch)
         if self.name_lookup is not None:
             self.tools_menu.add_command(label="Combine Mods", command=self.combine_mods)
@@ -1987,12 +2037,9 @@ class MainWindow:
         return True
 
     def on_ctrl_v(self, event):
-        if self.selected_view.get() == "SourceView":
-            self.selected_view.set("HierarchyView")
-            self.create_hierarchy_view()
-        else:
-            self.selected_view.set("SourceView")
-            self.create_source_view()
+        views = ("EventView", "HierarchyView", "SourceView")
+        self.selected_view.set(views[(views.index(self.selected_view.get()) + 1) % len(views)])
+        self.view_selected()
 
     def on_ctrl_n(self, event):
         if not self.check_unsaved("You have unsaved changes, are you sure you want to clear?"):
@@ -2000,10 +2047,7 @@ class MainWindow:
         self.mod_handler.delete_mod(self.mod_handler.get_active_mod())
         self.reset_unsaved_changes()
         self.mod_handler.create_new_mod("default")
-        if self.selected_view.get() == "SourceView":
-            self.create_source_view()
-        else:
-            self.create_hierarchy_view()
+        self.create_view()
 
     def on_ctrl_a(self, event):
         if not isinstance(event.widget, (tkinter.Entry, tkinter.Text)) and hasattr(self, "archive_search"):
@@ -2287,6 +2331,13 @@ class MainWindow:
             else:
                 video_files = [file for file in import_files if os.path.splitext(file)[1].lower() == ".bk2"]
             import_files = audio_files + video_files
+            row = event.widget.identify_row(event.y_root - self.treeview.winfo_rooty())
+            if row and audio_files and not video_files and self.treeview.item(row, option="values")[0] in ("Game Event", "Random Sequence"):
+                targets = self.sounds_below(row)
+                if askokcancel(parent=self.root, title="Import", message=f"Replace all {len(targets)} sounds of {self.treeview.item(row, option='text')}?") \
+                        and self.confirm_shared(list(filter(None, [self.event_of(row)])), targets):
+                    self.import_files({file: targets[index::len(audio_files)] for index, file in enumerate(audio_files) if targets[index::len(audio_files)]})
+                return
             if (
                 self.treeview.item(event.widget.identify_row(event.y_root - self.treeview.winfo_rooty()), option="values")
                 and len(import_files) == 1
@@ -2763,17 +2814,11 @@ class MainWindow:
 
     def remove_game_archive(self, archive_name):
         self.mod_handler.get_active_mod().remove_game_archive(archive_name)
-        if self.selected_view.get() == "SourceView":
-            self.create_source_view()
-        else:
-            self.create_hierarchy_view()
+        self.create_view()
 
     def remove_all_game_archives(self):
         self.mod_handler.get_active_mod().remove_all_game_archives()
-        if self.selected_view.get() == "SourceView":
-            self.create_source_view()
-        else:
-            self.create_hierarchy_view()
+        self.create_view()
 
     def treeview_on_right_click(self, event):
         clicked = self.treeview.identify_row(event.y)
@@ -2785,12 +2830,16 @@ class MainWindow:
             selects = self.treeview.selection()
             is_single = len(selects) == 1
 
-            all_audio = True
-            for select in selects:
-                values = self.treeview.item(select, option="values")
-                if values[0] != "Audio Source":
-                    all_audio = False
-                    break
+            types = {self.treeview.item(select, option="values")[0] for select in selects}
+            all_audio = types == {"Audio Source"}
+            if types and types <= {"Game Event", "Random Sequence"}:
+                sounds = list(dict.fromkeys(source for select in selects for source in self.sounds_below(select)))
+                shown = list(filter(None, map(self.event_of, selects)))
+                if is_single and types == {"Game Event"}:
+                    self.right_click_menu.add_command(label="Play like in the game", command=self.sound_event_panel.play)
+                self.right_click_menu.add_command(label=f"Replace all {len(sounds)} sounds...", command=lambda: self.confirm_shared(shown, sounds) and self.targeted_import(targets=sounds))
+                self.right_click_menu.add_command(label=f"Silence all {len(sounds)} sounds", command=lambda: self.confirm_shared(shown, sounds) and self.silence_sounds(sounds))
+                self.right_click_menu.add_separator()
 
             self.right_click_menu.add_command(
                 label=("Copy File ID" if is_single else "Copy File IDs"),
@@ -2849,6 +2898,8 @@ class MainWindow:
                 
                 if is_single:
                     self.right_click_menu.add_command(label="Edit...", command=lambda: self.edit_sound(int(tags[0])))
+                self.right_click_menu.add_command(label="Silence", command=lambda: self.silence_sounds(
+                    list(dict.fromkeys(int(self.treeview.item(select, option="tags")[0]) for select in selects))))
                 
                 self.right_click_menu.add_command(
                     label=("Dump As .wem" if is_single else "Dump Selected As .wem"),
@@ -2886,6 +2937,18 @@ class MainWindow:
                 item_id = self.treeview.item(item, option="tags")[0]
             if item_type == "Audio Source":
                 self.mod_handler.get_active_mod().revert_audio(item_id)
+            elif item_type in ("Game Event", "Random Sequence"):
+                bank_id = int(self.treeview.item(self.bank_item(item), option="tags")[0])
+                bank = self.mod_handler.get_active_mod().get_wwise_bank(bank_id)
+                if item_type == "Random Sequence":
+                    entries = self.get_events(bank).below(bank.hierarchy.get_entry(int(item_id)))
+                else:
+                    entries = [entry for layer in self.find_event(bank_id, int(item_id)).layers for entry in layer.bank.below(layer.entry)]
+                for entry in entries:
+                    if entry.modified:
+                        self.mod_handler.get_active_mod().revert_hierarchy_entry(bank_id, entry.get_id())
+                for source_id in self.sounds_below(item):
+                    self.mod_handler.get_active_mod().revert_audio(source_id)
             elif item_type == "Sound Bank":
                 self.mod_handler.get_active_mod().revert_wwise_bank(item_id)
             elif item_type == "Bink Video":
@@ -2903,6 +2966,19 @@ class MainWindow:
                 self.mod_handler.get_active_mod().revert_hierarchy_entry(parent_id, item_id)
         self.check_modified()
 
+    def bank_item(self, item):
+        while self.treeview.parent(self.treeview.parent(item)):
+            item = self.treeview.parent(item)
+        return item
+
+    def sounds_below(self, item) -> list[int]:
+        """
+        The IDs of the sounds in an event or sequence, or of the sound itself
+        """
+        if self.treeview.item(item, option="values")[0] == "Audio Source":
+            return [int(self.treeview.item(item, option="tags")[0])]
+        return list(dict.fromkeys(source for child in self.treeview.get_children(item) for source in self.sounds_below(child)))
+
     def treeview_on_double_click(self, event):
         """
         It work as before but it's setup for playing multiple selected .wem 
@@ -2917,6 +2993,10 @@ class MainWindow:
             tags = self.treeview.item(select, option="tags")
             if values[0] == "Audio Source":
                 self.play_audio(int(tags[0]))
+            if values[0] == "Game Event" and len(selects) == 1:
+                self.show_info_window()
+                self.sound_event_panel.play()
+                return "break" # don't open and close the entry
             if values[0] == "Bink Video" and os.path.exists(os.path.join(self.app_state.rad_tools_path, RAD_TOOLS)):
                 self.play_video(int(tags[0]))
 
@@ -2938,10 +3018,7 @@ class MainWindow:
         old_language = language
         language = language_lookup(self.selected_language.get())
         if language != old_language:
-            if self.selected_view.get() == "SourceView":
-                self.create_source_view()
-            else:
-                self.create_hierarchy_view()
+            self.create_view()
     
     def search_down(self):
         if len(self.search_results) > 0:
@@ -2968,10 +3045,7 @@ class MainWindow:
         if selection_type == "Archive File":
             return
         selection_id = int(self.treeview.item(self.treeview.selection(), option="tags")[0])
-        item = self.treeview.selection()[0]
-        while self.treeview.parent(self.treeview.parent(item)):
-            item = self.treeview.parent(item)
-        bank_id = int(self.treeview.item(item, option="tags")[0])
+        bank_id = int(self.treeview.item(self.bank_item(self.treeview.selection()[0]), option="tags")[0])
         for child in self.entry_info_panel.winfo_children():
             child.pack_forget()
         if selection_type == "String":
@@ -2989,6 +3063,11 @@ class MainWindow:
         elif selection_type == "Music Track":
             self.track_info_panel.set_track(self.mod_handler.get_active_mod().get_hierarchy_entry(selection_id))
             self.track_info_panel.frame.pack(side="top", fill="x", padx=8, pady=8)
+        elif selection_type == "Game Event":
+            event = self.find_event(bank_id, selection_id)
+            if event is not None:
+                self.sound_event_panel.set_event(event)
+                self.sound_event_panel.frame.pack(side="top", fill="both", padx=8, pady=8)
         elif selection_type == "Sound Bank":
             pass
         elif selection_type == "Text Bank":
@@ -3063,9 +3142,10 @@ class MainWindow:
         info = read_wem_info(audio.get_data())
         return format_time(info.duration) if info is not None else ""
 
-    def create_treeview_entry(self, entry, parent_item=""): #if HircEntry, add id of parent bank to the tags
+    def create_treeview_entry(self, entry, parent_item="", events: BankEvents | None = None): #if HircEntry, add id of parent bank to the tags
         if entry is None: return
         length = ""
+        info = ""
         if isinstance(entry, GameArchive):
             tree_entry = self.treeview.insert(parent_item, END, tag=entry.name)
         else:
@@ -3076,16 +3156,7 @@ class MainWindow:
             if entry.modified or (isinstance(entry, (wwise_hierarchy_154.HircEntry, wwise_hierarchy_140.HircEntry)) and entry.has_modified_children()):
                 self.mark_modified(entry, tree_entry)
         if isinstance(entry, WwiseBank):
-            if self.name_lookup is not None:
-                bank = self.name_lookup.lookup_soundbank(str(entry.get_id()))
-                if not bank.success:
-                    name = entry.dep.data
-                elif bank.language != "none":
-                    name = f"{bank.friendlyname} ({bank.language})"
-                else:
-                    name = bank.friendlyname
-            else:
-                name = entry.dep.data
+            name = self.bank_name(entry)
             entry_type = "Sound Bank"
         elif isinstance(entry, TextBank):
             name = f"{entry.get_id()}.text"
@@ -3094,6 +3165,8 @@ class MainWindow:
             name = self.labels.display_name(entry.get_short_id(), f"{entry.get_id()}.wem")
             entry_type = "Audio Source"
             length = self.get_length(entry)
+            if events is not None:
+                info = self.describe_uses(events.by_source.get(entry.get_short_id(), []))
         elif isinstance(entry, (wwise_hierarchy_154.TrackInfoStruct, wwise_hierarchy_140.TrackInfoStruct)):
             name = f"Event {entry.get_id()}"
             entry_type = "Event"
@@ -3109,6 +3182,8 @@ class MainWindow:
         elif isinstance(entry, (wwise_hierarchy_154.RandomSequenceContainer, wwise_hierarchy_140.RandomSequenceContainer)):
             entry_type = "Random Sequence"
             name = f"Sequence {entry.get_id()}"
+            if events is not None:
+                info = self.describe_uses([(event, None) for event in events.by_entry.get(entry.get_id(), [])])
         elif isinstance(entry, GameArchive):
             name = entry.name
             entry_type = "Archive File"
@@ -3117,7 +3192,7 @@ class MainWindow:
             name = f"Video {entry.file_id}"
             entry_type = "Bink Video"
         self.treeview.item(tree_entry, text=name)
-        self.treeview.item(tree_entry, values=(entry_type, length))
+        self.treeview.item(tree_entry, values=(entry_type, length, info))
         return tree_entry
         
     def clear_search(self):
@@ -3126,6 +3201,266 @@ class MainWindow:
         self.search_label['text'] = ""
         self.search_text_var.set("")
             
+    # --- what the sounds are for
+
+    def view_selected(self):
+        self.app_state.view = self.selected_view.get()
+        self.create_view()
+
+    def create_view(self, new_game_archive=None):
+        if self.selected_view.get() == "SourceView":
+            self.create_source_view(new_game_archive)
+        elif self.selected_view.get() == "HierarchyView":
+            self.create_hierarchy_view(new_game_archive)
+        else:
+            self.create_event_view(new_game_archive)
+
+    def get_events(self, bank: WwiseBank) -> BankEvents:
+        known = self.bank_events.get(bank.get_id())
+        if known is None or known[0] is not bank:
+            try:
+                events = BankEvents(bank)
+            except Exception: # the sounds can still be shown without what they are for
+                logger.exception(f"Reading the events of sound bank {bank.get_id()}")
+                events = BankEvents(None)
+            known = self.bank_events[bank.get_id()] = (bank, events)
+        return known[1]
+
+    def find_event(self, bank_id: int, event_id: int):
+        try:
+            bank = self.mod_handler.get_active_mod().get_wwise_bank(bank_id)
+        except KeyError:
+            return None
+        return next((event for event in self.get_events(bank).events if event.id == event_id), None)
+
+    def get_sound_data(self, source_id: int):
+        """
+        None if the sound isn't in the archives that are open
+        """
+        try:
+            return self.mod_handler.get_active_mod().get_audio_source(source_id).get_data()
+        except KeyError:
+            return None
+
+    @staticmethod
+    def describe_uses(uses) -> str:
+        if not uses:
+            return ""
+        return uses[0][0].name + (f"  +{len(uses) - 1}" if len(uses) > 1 else "")
+
+    def uses_of(self, source_id: int) -> list:
+        """
+        Every (event, layer) of the open sound banks that plays the sound
+        """
+        uses = []
+        for bank in self.mod_handler.get_active_mod().get_wwise_banks().values():
+            uses += self.get_events(bank).by_source.get(source_id, [])
+        return uses
+
+    def uses_of_entry(self, entry_id: int) -> list:
+        """
+        The same for a sequence
+        """
+        return [(event, layer) for bank in self.mod_handler.get_active_mod().get_wwise_banks().values()
+                for event in self.get_events(bank).by_entry.get(entry_id, [])
+                for layer in event.layers if any(entry.get_id() == entry_id for entry in event.bank.below(layer.entry))]
+
+    def create_event_view(self, new_game_archive=None):
+        self.show_hidden_items()
+        self.only_changed.set(False)
+        self.clear_search()
+        self.ui_queue.call(self.update_help)
+        mod = self.mod_handler.get_active_mod()
+        if new_game_archive is not None:
+            archive_list = [new_game_archive]
+        else:
+            self.treeview.delete(*self.treeview.get_children())
+            archive_list = mod.get_game_archives().values()
+        for archive in archive_list:
+            archive_entry = self.create_treeview_entry(archive)
+            for bank in archive.wwise_banks.values():
+                events = self.get_events(bank)
+                bank_entry = self.create_treeview_entry(bank, archive_entry)
+                self.treeview.item(bank_entry, open=len(archive.wwise_banks) == 1)
+                shown = set()
+                for event in events.events:
+                    if not event.layers:
+                        continue
+                    event_entry = self.treeview.insert(bank_entry, END, text=event.name, tags=(event.id,), values=("Game Event", "", event.describe()))
+                    changed = False
+                    for layer in event.layers:
+                        if layer.is_sequence:
+                            layer_entry = self.create_treeview_entry(layer.entry, event_entry)
+                            facts = [layer.describe_conditions(short=True), "loops" if layer.loops else "", f"{layer.gain:+.0f} dB", f"{layer.reach:g} m" if layer.reach else ""]
+                            self.treeview.set(layer_entry, "info", ", ".join(filter(None, facts)))
+                        else:
+                            layer_entry = event_entry
+                        for source_id in layer.sources:
+                            shown.add(source_id)
+                            try:
+                                audio = mod.get_audio_source(source_id)
+                            except KeyError:
+                                continue # in another archive
+                            source_entry = self.create_treeview_entry(audio, layer_entry)
+                            if layer_entry is event_entry:
+                                self.treeview.set(source_entry, "info", layer.describe_conditions())
+                            changed = changed or audio.modified
+                    if changed:
+                        self.treeview.item(event_entry, tags=(event.id, "modified"))
+                for entry in bank.hierarchy.get_sounds() + bank.hierarchy.get_music_tracks():
+                    for source in entry.sources:
+                        if source.plugin_id == VORBIS and source.source_id not in shown:
+                            shown.add(source.source_id)
+                            try:
+                                item = self.create_treeview_entry(mod.get_audio_source(source.source_id), bank_entry)
+                            except KeyError:
+                                continue
+                            self.treeview.set(item, "info", "not used by an event here")
+            self.show_other_contents(archive, archive_entry)
+
+    def show_other_contents(self, archive, archive_entry):
+        for text_bank in archive.text_banks.values():
+            if text_bank.language == language:
+                bank_entry = self.create_treeview_entry(text_bank, archive_entry)
+                for string_entry in text_bank.entries.values():
+                    self.create_treeview_entry(string_entry, bank_entry)
+        for video_source in archive.video_sources.values():
+            self.create_treeview_entry(video_source, archive_entry)
+
+    def mark_event_of(self, item):
+        """
+        An event is marked as changed when one of its sounds is
+        """
+        parent = self.treeview.parent(item)
+        while parent and self.treeview.item(parent, option="values")[0] != "Game Event":
+            parent = self.treeview.parent(parent)
+        if not parent:
+            return
+        def is_changed(child):
+            return self.treeview.tag_has("modified", child) or any(is_changed(below) for below in self.treeview.get_children(child))
+        tags = [tag for tag in self.treeview.item(parent, option="tags") if tag != "modified"]
+        if any(is_changed(child) for child in self.treeview.get_children(parent)):
+            tags.append("modified")
+        self.treeview.item(parent, tags=tags)
+
+    def show_in_tree(self, event, layer=None):
+        """
+        Select the event in the list, or one of its layers
+        """
+        if self.selected_view.get() != "EventView":
+            self.selected_view.set("EventView")
+            self.view_selected()
+        self.show_all_items()
+        for item in self.treeview.tag_has(event.id):
+            if self.treeview.item(item, option="values")[0] != "Game Event":
+                continue
+            if self.find_event(int(self.treeview.item(self.bank_item(item), option="tags")[0]), event.id) is not event:
+                continue # the same event in another sound bank
+            if layer is not None:
+                position = event.layers.index(layer)
+                below = self.treeview.get_children(item)
+                if layer.is_sequence:
+                    sequences = [child for child in below if self.treeview.item(child, option="values")[0] == "Random Sequence"]
+                    item = sequences[sum(other.is_sequence for other in event.layers[:position])]
+                    self.treeview.item(item, open=True)
+                else:
+                    item = next((child for child in below if self.treeview.item(child, option="tags")[0] == str(layer.sources[0])), item)
+            self.treeview.see(item)
+            self.treeview.selection_set(item)
+            self.treeview.focus(item)
+            return
+
+    def show_all_items(self):
+        if self.only_changed.get():
+            self.only_changed.set(False)
+            self.update_hidden_items()
+
+    def event_of(self, item):
+        """
+        The event that an item of the list belongs to
+        """
+        while item and self.treeview.item(item, option="values")[0] != "Game Event":
+            item = self.treeview.parent(item)
+        if not item:
+            return None
+        return self.find_event(int(self.treeview.item(self.bank_item(item), option="tags")[0]), int(self.treeview.item(item, option="tags")[0]))
+
+    def confirm_shared(self, events: list, sources: list[int]) -> bool:
+        """
+        Some sounds are used by several events, so a change can be heard in more places
+        """
+        if not events:
+            return True # chosen by sequence, which already shows its events
+        known = {event.name for event in events}
+        known |= {ending.name for event in events if event.loops and (ending := event.bank.ending_of(event)) is not None}
+        others = {other.name for source in sources for other, _ in self.uses_of(source)} - known
+        if not others:
+            return True
+        names = sorted(others)
+        return askokcancel(parent=self.root, title=events[0].name, message="Some of these sounds are also used by:\n\n" + "\n".join(names[:8])
+                           + (f"\nand {len(names) - 8} more" if len(names) > 8 else "") + "\n\nThey will change there too.")
+
+    def show_message(self, title: str, message: str):
+        showwarning(parent=self.root, title=title, message=message)
+
+    def play_clip(self, sound_id: str, clip: AudioClip, name: str):
+        try:
+            self.audio_player.play_audio(sound_id, clip, name)
+        except (OSError, ValueError) as e:
+            showerror(parent=self.root, title="Play", message=str(e))
+
+    def silence_sounds(self, sources: list[int]):
+        self.task_manager.schedule(name="Making sounds silent", callback=self.import_files_callback, task=self.silence_sounds_task, sources=sources)
+
+    @task
+    def silence_sounds_task(self, sources: list[int]):
+        self.mod_handler.get_active_mod().silence_sounds(sources)
+
+    def revert_sounds(self, sources: list[int]):
+        for source_id in sources:
+            try:
+                self.mod_handler.get_active_mod().revert_audio(source_id)
+            except KeyError:
+                pass # in an archive that isn't open
+        self.check_modified()
+        self.show_info_window()
+
+    def export_sound_list(self):
+        mod = self.mod_handler.get_active_mod()
+        banks = [bank for bank in mod.get_wwise_banks().values() if self.get_events(bank).events]
+        if not banks:
+            showwarning(parent=self.root, title="Sound list", message="Open a weapon, vehicle or voice first.")
+            return
+        names = [self.bank_name(bank) for bank in banks]
+        path = filedialog.asksaveasfilename(parent=self.root, title="Save the list", initialfile=f"{mod_package.safe_file_name(names[0]) if len(banks) == 1 else 'sounds'}.csv",
+                                            defaultextension=".csv", filetypes=[("Spreadsheet", "*.csv")])
+        if not path:
+            return
+
+        def length_of(source_id):
+            info = read_wem_info(self.get_sound_data(source_id) or b"")
+            return info.duration if info is not None else 0.0
+
+        separator = ";" if decimal_comma() else ","
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f, delimiter=separator)
+                writer.writerow(SOUND_ROWS_HEADER)
+                for bank, name in zip(banks, names):
+                    for row in sound_rows(self.get_events(bank), name, self.labels.get, length_of):
+                        writer.writerow([str(value).replace(".", ",") if separator == ";" and isinstance(value, float) else value for value in row])
+        except OSError as e:
+            showerror(parent=self.root, title="Sound list", message=f"The list could not be saved: {e}")
+            return
+        tkinter.messagebox.showinfo(parent=self.root, title="Sound list", message=f"{os.path.basename(path)} is ready. It opens in Excel or any other spreadsheet program.")
+
+    def bank_name(self, bank: WwiseBank) -> str:
+        if self.name_lookup is not None:
+            known = self.name_lookup.lookup_soundbank(str(bank.get_id()))
+            if known.success:
+                return known.friendlyname if known.language == "none" else f"{known.friendlyname} ({known.language})"
+        return bank.dep.data.strip("\x00")
+
     def create_hierarchy_view(self, new_game_archive=None):
         self.show_hidden_items()
         self.only_changed.set(False)
@@ -3142,6 +3477,7 @@ class MainWindow:
             archive_entry = self.create_treeview_entry(archive)
             for bank in archive.wwise_banks.values():
                 sequence_sources.clear()
+                events = self.get_events(bank)
                 bank_entry = self.create_treeview_entry(bank, archive_entry)
                 self.treeview.item(bank_entry, open=len(archive.wwise_banks) == 1)
                 for hierarchy_entry in bank.hierarchy.entries.values():
@@ -3159,7 +3495,7 @@ class MainWindow:
                                     except:
                                         pass
                     elif hierarchy_entry.hierarchy_type == HircType.RandomSequenceContainer:
-                        container_entry = self.create_treeview_entry(hierarchy_entry, bank_entry)
+                        container_entry = self.create_treeview_entry(hierarchy_entry, bank_entry, events)
                         for playlist_item in hierarchy_entry.playListItems:
                             sound = bank.hierarchy.entries.get(playlist_item.ulPlayID)
                             if sound is None or not sound.hierarchy_type == HircType.Sound:
@@ -3167,23 +3503,17 @@ class MainWindow:
                             if len(sound.sources) > 0 and sound.sources[0].plugin_id == VORBIS:
                                 sequence_sources.add(sound)
                                 try:
-                                    self.create_treeview_entry(self.mod_handler.get_active_mod().get_audio_source(sound.sources[0].source_id), container_entry)
+                                    self.create_treeview_entry(self.mod_handler.get_active_mod().get_audio_source(sound.sources[0].source_id), container_entry, events)
                                 except:
                                     pass
                 for hierarchy_entry in bank.hierarchy.entries.values():
                     if hierarchy_entry.hierarchy_type == HircType.Sound and hierarchy_entry not in sequence_sources:
                         if hierarchy_entry.sources[0].plugin_id == VORBIS:
                             try:
-                                self.create_treeview_entry(self.mod_handler.get_active_mod().get_audio_source(hierarchy_entry.sources[0].source_id), bank_entry)
+                                self.create_treeview_entry(self.mod_handler.get_active_mod().get_audio_source(hierarchy_entry.sources[0].source_id), bank_entry, events)
                             except:
                                 pass
-            for text_bank in archive.text_banks.values():
-                if text_bank.language == language:
-                    bank_entry = self.create_treeview_entry(text_bank, archive_entry)
-                    for string_entry in text_bank.entries.values():
-                        self.create_treeview_entry(string_entry, bank_entry)
-            for video_source in archive.video_sources.values():
-                self.create_treeview_entry(video_source, archive_entry)
+            self.show_other_contents(archive, archive_entry)
                 
     def create_source_view(self, new_game_archive=None):
         self.show_hidden_items()
@@ -3201,6 +3531,7 @@ class MainWindow:
             archive_entry = self.create_treeview_entry(archive)
             for bank in archive.wwise_banks.values():
                 existing_sources.clear()
+                events = self.get_events(bank)
                 bank_entry = self.create_treeview_entry(bank, archive_entry)
                 self.treeview.item(bank_entry, open=len(archive.wwise_banks) == 1)
                 for hierarchy_entry in bank.hierarchy.get_sounds() + bank.hierarchy.get_music_tracks():
@@ -3208,16 +3539,10 @@ class MainWindow:
                         if source.plugin_id == VORBIS and source.source_id not in existing_sources:
                             existing_sources.add(source.source_id)
                             try:
-                                self.create_treeview_entry(self.mod_handler.get_active_mod().get_audio_source(source.source_id), bank_entry)
+                                self.create_treeview_entry(self.mod_handler.get_active_mod().get_audio_source(source.source_id), bank_entry, events)
                             except:
                                 pass
-            for text_bank in archive.text_banks.values():
-                if text_bank.language == language:
-                    bank_entry = self.create_treeview_entry(text_bank, archive_entry)
-                    for string_entry in text_bank.entries.values():
-                        self.create_treeview_entry(string_entry, bank_entry)
-            for video_source in archive.video_sources.values():
-                self.create_treeview_entry(video_source, archive_entry)
+            self.show_other_contents(archive, archive_entry)
                 
     def recursive_match(self, search_text_var, item):
         if self.treeview.item(item, option="values")[0] == "String":
@@ -3225,7 +3550,7 @@ class MainWindow:
             match = search_text_var in string_entry.get_text().lower()
         else:
             s = self.treeview.item(item, option="text")
-            match = search_text_var in s.lower()
+            match = search_text_var in s.lower() or (self.selected_view.get() != "EventView" and search_text_var in self.treeview.set(item, "info").lower())
         children = self.treeview.get_children(item)
         if match: self.search_results.append(item)
         if len(children) > 0:
@@ -3289,10 +3614,7 @@ class MainWindow:
         self.mod_handler.delete_mod(self.mod_handler.get_active_mod())
         self.reset_unsaved_changes()
         self.mod_handler.create_new_mod("default")
-        if self.selected_view.get() == "SourceView":
-            self.create_source_view()
-        else:
-            self.create_hierarchy_view()
+        self.create_view()
         self.task_manager.schedule(name=f"Loading Archive {os.path.basename(archive_file)}",
                                    callback=self.load_archive_task_finished, task=self.load_archive_task,
                                    archive_files=[archive_file])
@@ -3333,10 +3655,7 @@ class MainWindow:
                 archive = self.mod_handler.get_active_mod().get_game_archive(os.path.basename(archive_file))
                 new_game_archives.append(archive)
         for archive in new_game_archives:
-            if self.selected_view.get() == "SourceView":
-                self.create_source_view(new_game_archive=archive)
-            else:
-                self.create_hierarchy_view(new_game_archive=archive)
+            self.create_view(archive)
         if len(new_game_archives) > 0:
             self.clear_search()
             self.update_language_menu()
@@ -3398,6 +3717,8 @@ class MainWindow:
             self.treeview.item(i, tags=tags)
             if isinstance(entry, AudioSource):
                 self.treeview.set(i, "length", self.get_length(entry))
+            if isinstance(entry, (AudioSource, wwise_hierarchy_154.RandomSequenceContainer, wwise_hierarchy_140.RandomSequenceContainer)):
+                self.mark_event_of(i)
         
     def get_all_treeview_items(self, tree, item=""):
         children = tree.get_children(item)
@@ -3736,10 +4057,7 @@ class MainWindow:
 
     @callback
     def create_view_callback(self):
-        if self.selected_view.get() == "SourceView":
-            self.create_source_view()
-        else:
-            self.create_hierarchy_view()
+        self.create_view()
         
     @callback
     def import_patch_load_archive_finished(self, results):
@@ -3751,10 +4069,7 @@ class MainWindow:
                 archive = self.mod_handler.get_active_mod().get_game_archive(os.path.basename(archive_file))
                 new_game_archives.append(archive)
         for archive in new_game_archives:
-            if self.selected_view.get() == "SourceView":
-                self.create_source_view(new_game_archive=archive)
-            else:
-                self.create_hierarchy_view(new_game_archive=archive)
+            self.create_view(archive)
         if "9ba626afa44a3aa3" in [archive.name for archive in new_game_archives]:
             self.update_language_menu()
 

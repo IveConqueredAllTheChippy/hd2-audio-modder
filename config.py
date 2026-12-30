@@ -24,6 +24,7 @@ CONFIG_FIELDS = {
     "use_wwise": bool,
     "match_volume": bool,
     "last_mod": dict,
+    "view": str,
 }
 
 class Config:
@@ -47,6 +48,7 @@ class Config:
         self.workspace_paths = set() if workspace_paths is None else workspace_paths
         self.use_wwise = False
         self.match_volume = False
+        self.view = "EventView" # how the sounds are listed
         self.last_mod: dict = {} # name, description and icon of the last export
 
     """

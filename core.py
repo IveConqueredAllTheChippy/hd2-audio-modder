@@ -2550,6 +2550,22 @@ class Mod:
         with open(path, "rb") as f:
             return read_wem_info(f.read(128)) is not None
 
+    def silence_sounds(self, targets: list[int]):
+        """
+        Replace sounds by silence of the same length
+        """
+        silent: dict[tuple[int, int], bytes] = {}
+        for target in targets:
+            try:
+                info = read_wem_info(self.get_audio_source(target).get_data())
+            except KeyError:
+                continue # in an archive that isn't open
+            frames, channels = (round(info.duration*48000), min(info.channels, 2)) if info is not None else (4800, 1)
+            key = (max(frames, 480), channels)
+            if key not in silent:
+                silent[key] = wem_encoder.encode_wem(AudioClip(numpy.zeros(key, numpy.float32), 48000))
+            self.set_sound(silent[key], [target])
+
     def get_original_clip(self, audio_id: int) -> AudioClip:
         audio = self.get_audio_source(audio_id)
         return AudioClip.decode(audio.data_old if audio.modified and audio.data_old != b"" else audio.get_data())
