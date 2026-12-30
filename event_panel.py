@@ -25,6 +25,11 @@ def readable(name: str) -> str:
     return name.replace("_", " ")
 
 
+def is_gunfire(name: str) -> bool:
+    words = name.split("_")
+    return "fire" in words and "dry" not in words and "haptics" not in words and words[0] in ("wep", "weapon", "minigun", "strat")
+
+
 class ClipCache:
     """
     Decoded sounds, so playing an event again doesn't have to decode them
@@ -181,9 +186,16 @@ class SoundEventWindow:
         self.related_label = ttk.Label(self.frame, justify="left", wraplength=480)
         self.related_label.pack(fill="x", pady=(14, 0))
 
+        self.shared_frame = ttk.Frame(self.frame)
+        self.shared_label = ttk.Label(self.shared_frame, justify="left", wraplength=480,
+                                      text="Not all you hear while a gun fires is in here. The echo of the shots (wep_reflection), the falling shells "
+                                           "(surface_casing) and the bullet hits belong to all guns, and are in another sound bank.")
+        self.shared_label.pack(fill="x")
+        ttk.Button(self.shared_frame, text="Open the shared gun sounds", command=self.window.open_shared_weapon_sounds).pack(anchor="w", pady=(6, 0))
+
     def resized(self, event):
         if event.widget is self.frame:
-            for label in (self.title_label, self.facts_label, self.related_label):
+            for label in (self.title_label, self.facts_label, self.related_label, self.shared_label):
                 label.configure(wraplength=max(200, event.width - 10))
 
     # --- showing an event
@@ -271,6 +283,9 @@ class SoundEventWindow:
         if stopped:
             lines.append(f"Ends {', '.join(stopped[:3])}" + (f" and {len(stopped) - 3} more." if len(stopped) > 3 else "."))
         self.related_label.configure(text="\n".join(lines))
+        self.shared_frame.pack_forget()
+        if is_gunfire(event.name):
+            self.shared_frame.pack(fill="x", pady=(14, 0))
 
     def choose(self, group: int, value: int):
         self.choices[group] = value

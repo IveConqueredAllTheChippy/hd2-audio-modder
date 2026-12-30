@@ -48,6 +48,8 @@ of the original explains more.
 
 To replace a sound completely, change every variation of every layer that can be heard. Looping
 events are ended by another event, which often has sounds of its own (`minigun_loop_fire_stop`).
+What all guns have in common is in another sound bank, `weapons_superearth`: the echo of the shots
+(`wep_reflection_...`), falling shells (`surface_casing_...`) and bullet hits.
 The View menu also has the list by sequence and the plain list of sounds.
 
 About one event in six has no known name yet, and is shown with its number.

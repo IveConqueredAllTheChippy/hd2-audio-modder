@@ -12,7 +12,7 @@ import numpy as np
 import sound_events
 from audio_clip import AudioClip
 from const import VORBIS
-from event_panel import ClipCache, mix_parts
+from event_panel import ClipCache, is_gunfire, mix_parts
 from sound_events import BankEvents, distance_curve, name_of, sound_rows, volume_at, wwise_id
 
 
@@ -182,6 +182,10 @@ class TestTracing(unittest.TestCase):
         self.assertAlmostEqual(float(np.abs(near.samples).max()), 0.9, 3)
         self.assertAlmostEqual(float(np.abs(far.samples).max()), 0.45, 3)
         self.assertEqual(mix_parts(parts, lambda source: None).frames, 0)
+
+    def test_gunfire(self):
+        self.assertTrue(is_gunfire("wep_hmg101_fire") and is_gunfire(FIRE))
+        self.assertFalse(is_gunfire(DRAW) or is_gunfire("wep_foley_dry_fire_lmgs") or is_gunfire("wep_mg_reload_lid_open"))
 
     def test_cache_notices_changes(self):
         data = {1: b"broken"}

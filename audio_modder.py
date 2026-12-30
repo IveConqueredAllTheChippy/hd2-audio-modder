@@ -68,6 +68,8 @@ WINDOW_WIDTH = 1480
 WINDOW_HEIGHT = 848
 VERSION = "2.1.0"
 ICON = os.path.join(DIR, "icon.ico")
+SHARED_WEAPON_ARCHIVE = "e75f556a740e00c9" # has the sound bank content/audio/weapons_superearth
+SHARED_WEAPON_EVENT = "wep_reflection_ar"
 
 AUDIO_FILE_TYPES = [("Sounds", " ".join(f"*{extension}" for extension in SUPPORTED_AUDIO_TYPES))]
 
@@ -1734,6 +1736,7 @@ class MainWindow:
         self.labels = SoundLabels()
         self.bank_events: dict[int, tuple[WwiseBank, BankEvents]] = {}
         self.clip_cache = ClipCache(self.get_sound_data)
+        self.show_after_loading = "" # name of an event
         self.editor: SoundEditor | None = None
         self.hidden_items = [] # (item, parent, index) while only changed entries are shown
         
@@ -1809,7 +1812,7 @@ class MainWindow:
         
         self.treeview_panel = Frame(self.window)
         self.scroll_bar = ttk.Scrollbar(self.treeview_panel, orient=VERTICAL)
-        self.treeview = ttk.Treeview(self.treeview_panel, columns=("type", "length", "info"), displaycolumns=("info", "length", "type"))
+        self.treeview = ttk.Treeview(self.treeview_panel, columns=("type", "length", "info"), displaycolumns=("info", "length"))
         self.scroll_bar.pack(side="right", pady=8, fill="y", padx=(0, 10))
         self.treeview.pack(side="right", padx=(8, 0), pady=8, fill="both", expand=True)
         self.treeview.heading("#0", text="Sound")
@@ -1818,7 +1821,7 @@ class MainWindow:
         self.treeview.heading("info", text="What it is for")
         self.treeview.column("type", width=95, stretch=False)
         self.treeview.heading("type", text="Type")
-        self.treeview.column("length", width=68, stretch=False, anchor="e")
+        self.treeview.column("length", width=60, stretch=False, anchor="e")
         self.treeview.heading("length", text="Length")
         self.help_label = Label(self.treeview, justify="left", font=("Segoe UI", 11), text=HELP_TEXT)
         self.treeview.bind("<Configure>", lambda event: self.help_label.configure(wraplength=min(560, max(200, event.width - 60))))
@@ -2738,7 +2741,7 @@ class MainWindow:
         self.window.add(self.workspace_panel, minsize=140, stretch="never")
         self.workspace = ttk.Treeview(self.workspace_panel)
         self.workspace.heading("#0", text="Your folders")
-        self.workspace.column("#0", width=230)
+        self.workspace.column("#0", width=180)
         self.workspace_scroll_bar = ttk.Scrollbar(self.workspace_panel, orient=VERTICAL)
         self.workspace_scroll_bar['command'] = self.workspace.yview
         add_folder_button = ttk.Button(self.workspace_panel, text="Add a folder...", command=self.add_new_workspace)
@@ -3207,7 +3210,16 @@ class MainWindow:
         self.app_state.view = self.selected_view.get()
         self.create_view()
 
+    def set_columns(self):
+        """
+        Give the room to the names of the events, wherever they are in this view
+        """
+        in_events = self.selected_view.get() == "EventView"
+        self.treeview.column("#0", width=430 if in_events else 270, stretch=in_events)
+        self.treeview.column("info", width=150 if in_events else 300, stretch=not in_events)
+
     def create_view(self, new_game_archive=None):
+        self.set_columns()
         if self.selected_view.get() == "SourceView":
             self.create_source_view(new_game_archive)
         elif self.selected_view.get() == "HierarchyView":
@@ -3384,6 +3396,13 @@ class MainWindow:
         if not item:
             return None
         return self.find_event(int(self.treeview.item(self.bank_item(item), option="tags")[0]), int(self.treeview.item(item, option="tags")[0]))
+
+    def open_shared_weapon_sounds(self):
+        """
+        The sounds that all guns have in common, such as the echo of a shot
+        """
+        self.show_after_loading = SHARED_WEAPON_EVENT
+        self.load_archive(archive_file=os.path.join(self.app_state.game_data_path, SHARED_WEAPON_ARCHIVE))
 
     def confirm_shared(self, events: list, sources: list[int]) -> bool:
         """
@@ -3661,6 +3680,13 @@ class MainWindow:
             self.update_language_menu()
             for child in self.entry_info_panel.winfo_children():
                 child.forget()
+        event_name, self.show_after_loading = self.show_after_loading, ""
+        if event_name:
+            for bank in self.mod_handler.get_active_mod().get_wwise_banks().values():
+                for event in self.get_events(bank).events:
+                    if event.name == event_name:
+                        self.show_in_tree(event)
+                        return
 
     def save_mod(self):
         output_folder = filedialog.askdirectory(title="Select save location")
