@@ -16,6 +16,7 @@ from sound_events import MAKE_UP_GAIN, SEQUENCE, SOUND, SoundEvent
 
 AUDIBLE = -60.0 # dB. Quieter sequences are ones that the game turns up while it runs
 SMALLEST_CHANGE = 0.1 # dB
+LARGEST_BOOST = 12.0 # dB. More could come from another mix of the whole game, and be far too loud
 
 
 @dataclass
@@ -36,6 +37,7 @@ class Plan:
     silence: list[int] = field(default_factory=list)
     gone: dict[str, int] = field(default_factory=dict) # event -> how many of its old sequences it doesn't play anymore
     volumes: dict[int, dict[int, float]] = field(default_factory=dict) # bank -> sequence -> change in dB
+    limited: int = 0 # how many sequences were even louder in the old version
 
 
 def audio_data(wem: bytes) -> bytes:
@@ -67,8 +69,29 @@ def save_sounds(mod: Mod, events_of, chosen: dict[int, set[int]] | None = None) 
             for layer in event.layers:
                 layers[layer.id] = list(layer.sources)
                 volumes[layer.id] = layer.gain
-    saved.sounds = {sound_id: bytes(data) for sound_id, sound in mod.get_audio_sources().items() if (data := sound.get_data())}
+    needed = None if chosen is None else {source for bank_id in saved.banks for event in events_of(mod.get_wwise_banks()[bank_id]).events
+                                          if event.id in chosen[bank_id] for source in event.sources}
+    saved.sounds = {sound_id: bytes(data) for sound_id, sound in mod.get_audio_sources().items()
+                    if (needed is None or sound_id in needed) and (data := sound.get_data())}
     return saved
+
+
+def find_old_banks(saved: SavedSounds, mod: Mod, events_of) -> dict[int, int]:
+    """
+    Bank of the installed game -> the same one in the old version. Some were
+    renamed, which gives them another ID, but not to their sequences.
+    """
+    banks = mod.get_wwise_banks()
+    result = {bank_id: bank_id for bank_id in banks if bank_id in saved.banks}
+    renamed = [bank_id for bank_id in saved.banks if bank_id not in banks]
+    for bank_id, bank in banks.items():
+        if bank_id in result or not renamed:
+            continue
+        layers = {layer.id for event in events_of(bank).events for layer in event.layers}
+        best = max(renamed, key=lambda old: len(layers & saved.layers[old].keys()))
+        if layers & saved.layers[best].keys():
+            result[bank_id] = best
+    return result
 
 
 def _is_chosen(saved: SavedSounds, bank_id: int, event: SoundEvent) -> bool:
@@ -91,8 +114,9 @@ def make_plan(saved: SavedSounds, mod: Mod, events_of, silence_new: bool = False
         else:
             plan.replace[target] = old
 
-    traced = [(bank_id, event) for bank_id, bank in mod.get_wwise_banks().items() if bank_id in saved.banks
-              for event in events_of(bank).events if _is_chosen(saved, bank_id, event)]
+    old_banks = find_old_banks(saved, mod, events_of)
+    traced = [(old_bank, event) for bank_id, old_bank in old_banks.items()
+              for event in events_of(mod.get_wwise_banks()[bank_id]).events if _is_chosen(saved, old_bank, event)]
     # First the sounds that still have their ID, which can be used in several places
     for _, event in traced:
         for source in event.sources:
@@ -116,15 +140,17 @@ def make_plan(saved: SavedSounds, mod: Mod, events_of, silence_new: bool = False
                 plan.silence += [source for source in missing if source not in plan.silence]
     for bank_id, event in traced:
         old_layers = {layer for layer in saved.banks[bank_id].get(event.id, ()) if saved.volumes[bank_id][layer] > AUDIBLE}
-        gone = len(old_layers - {layer.id for layer in event.layers})
+        gone = len([layer for layer in old_layers - {layer.id for layer in event.layers}
+                    if not set(saved.layers[bank_id][layer]) <= set(event.sources)]) # voice lines got other IDs, but are still there
         if gone:
             plan.gone[event.name] = gone
-    for bank_id, event in traced if with_volumes else ():
-        for layer in event.layers:
-            before = saved.volumes[bank_id].get(layer.id)
+    for bank_id, old_bank in old_banks.items() if with_volumes else ():
+        for layer in (layer for event in events_of(mod.get_wwise_banks()[bank_id]).events if _is_chosen(saved, old_bank, event) for layer in event.layers):
+            before = saved.volumes[old_bank].get(layer.id)
             if (before is not None and min(before, layer.gain) > AUDIBLE and abs(before - layer.gain) >= SMALLEST_CHANGE
                     and layer.entry.hierarchy_type in (SEQUENCE, SOUND)):
-                plan.volumes.setdefault(bank_id, {})[layer.id] = before - layer.gain
+                plan.volumes.setdefault(bank_id, {})[layer.id] = min(before - layer.gain, LARGEST_BOOST)
+    plan.limited = sum(change == LARGEST_BOOST for changes in plan.volumes.values() for change in changes.values())
     if saved.chosen is None:
         # Sounds that no event is known for
         for source in current:
@@ -169,7 +195,8 @@ def describe(plan: Plan) -> str:
     volumes = [change for changes in plan.volumes.values() for change in changes.values()]
     if volumes:
         lines.append(f"The volume of {len(volumes)} sequence{'' if len(volumes) == 1 else 's'} is like in the old version again "
-                     f"({min(volumes):+.1f} to {max(volumes):+.1f} dB).")
+                     f"({min(volumes):+.1f} to {max(volumes):+.1f} dB)."
+                     + (f" {plan.limited} of them were even louder, but more than {LARGEST_BOOST:.0f} dB isn't added." if plan.limited else ""))
     if plan.same:
         lines.append(count(len(plan.same), "still the same as back then."))
     new = list(dict.fromkeys(source for sources in plan.new.values() for source in sources))

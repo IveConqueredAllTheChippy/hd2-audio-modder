@@ -20,7 +20,7 @@ import slim
 import sound_copies
 import sound_events
 from bank_list import BankList, Home, KnownBank, readable_name
-from old_sounds import SavedSounds, audio_data, make_plan
+from old_sounds import audio_data, make_plan
 from version_archive import VersionArchive, find_archive
 
 
@@ -198,6 +198,16 @@ class TestOldSounds(unittest.TestCase):
 
     def test_new_events_are_not_silenced(self):
         self.assertEqual(self.plan(silence_new=True).silence, [23])
+
+    def test_renamed_bank_and_loud_sequence(self):
+        old = self.make_mod({"fire": {1: (20.0, [10]), 9: (0.0, [12])}}, {10: wem(b"old"), 12: wem(b"voice")})
+        new = self.make_mod({"fire": {1: (0.0, [11]), 3: (0.0, [12])}}, {11: wem(b"new"), 12: wem(b"voice")})
+        bank = new.get_wwise_banks()[7]
+        other = self.make_mod({"other": {4: (0.0, [12])}}, {}).get_wwise_banks()[7]
+        new.get_wwise_banks = lambda: {5: other, 8: bank}
+        plan = make_plan(old_sounds.save_sounds(old, lambda bank: bank), new, lambda bank: bank)
+        self.assertEqual((plan.replace, plan.same, plan.volumes, plan.gone, plan.limited), ({11: 10}, [12], {8: {1: 12.0}}, {}, 1))
+        self.assertIn("even louder", old_sounds.describe(plan))
 
     def test_audio_data(self):
         self.assertEqual(audio_data(wem(b"1234", b"hash\3\0\0\0abc\0")), b"1234")

@@ -1461,7 +1461,7 @@ class ArchiveSearch(ttk.Entry):
             else:
                 unique: set[str] = set()
                 for entry in self.entries.values():
-                    match = entry.archive.find(query) != -1 or entry.name.lower().find(query) != -1 or \
+                    match = entry.archive.find(query) != -1 or entry.name.rsplit("/", 1)[-1].lower().find(query) != -1 or \
                             entry.friendlyname.lower().find(query) != -1
                     if not match or entry.name in unique:
                         continue
@@ -1493,7 +1493,7 @@ class ArchiveSearch(ttk.Entry):
         else:
             unique: set[str] = set()
             for entry in self.entries.values():
-                match = entry.archive.find(query) != -1 or entry.name.lower().find(query) != -1 or \
+                match = entry.archive.find(query) != -1 or entry.name.rsplit("/", 1)[-1].lower().find(query) != -1 or \
                         entry.friendlyname.lower().find(query) != -1
                 if not match or entry.name in unique:
                     continue
@@ -2955,9 +2955,10 @@ class MainWindow:
     def save_old_sounds_task(self, chosen, options):
         saved = old_sounds.save_sounds(self.mod_handler.get_active_mod(), self.get_events, chosen)
         # A sound bank can be in another archive today
-        archives = {self.bank_list.find(bank_id, self.game_has) for bank_id in saved.banks} - {""}
-        if chosen is None:
+        archives = {self.bank_list.find(bank_id, self.game_has) for bank_id in saved.banks}
+        if chosen is None or "" in archives: # the bank was renamed
             archives |= set(filter(self.game_has, saved.archives))
+        archives.discard("")
         if not archives:
             raise ValueError("These sound banks aren't in today's game anymore.")
         return saved, sorted(archives), options
