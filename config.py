@@ -14,6 +14,7 @@ OLD_CONFIG_PATH = os.path.join(DIR, "config.pickle")
 # name -> type; anything else in the file is ignored
 CONFIG_FIELDS = {
     "game_data_path": str,
+    "archive_path": str,
     "recent_files": list,
     "theme": str,
     "ui_scale": float,
@@ -48,6 +49,7 @@ class Config:
         self.workspace_paths = set() if workspace_paths is None else workspace_paths
         self.use_wwise = False
         self.match_volume = False
+        self.archive_path = "" # folder with old versions of the game
         self.view = "EventView" # how the sounds are listed
         self.last_mod: dict = {} # name, description and icon of the last export
 

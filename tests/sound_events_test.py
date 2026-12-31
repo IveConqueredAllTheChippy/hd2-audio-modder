@@ -16,6 +16,13 @@ from event_panel import ClipCache, is_gunfire, mix_parts
 from sound_events import BankEvents, distance_curve, name_of, sound_rows, volume_at, wwise_id
 
 
+class Hierarchy140:
+
+    def __init__(self, entries):
+        self.entries = {entry.get_id(): entry for entry in entries}
+        self.events = [entry for entry in entries if entry.hierarchy_type == sound_events.EVENT]
+
+
 class Hierarchy154:
 
     def __init__(self, entries):
@@ -194,6 +201,20 @@ class TestTracing(unittest.TestCase):
         self.assertIsNone(cache.get(2))
         self.assertIs(cache.clips[1][0], data[1])
 
+
+class TestOldBanks(unittest.TestCase):
+    """
+    Banks from before autumn 2025 have other property IDs and shorter attenuation objects
+    """
+
+    def test_properties(self):
+        points = struct.pack("<ffI", 0.0, 0.0, 4) + struct.pack("<ffI", 80.0, -1.0, 4)
+        falloff = make(sound_events.ATTENUATION, 90, misc=bytes(2) + bytes(7) + bytes([1]) + struct.pack("<BH", 2, 2) + points)
+        entries = [event("old_fire", 5), action(5, sound_events.PLAY[0], 1, {0x0F: 1500, 0x11: 100.0}),
+                   sequence(1, 0, [2], {0x00: -3.0, 0x06: 1.0, 0x07: 50.0, 0x46: 90}, positioning=b"\x03\x08"),
+                   sound(2, 1, 77, properties={0x3A: 0}), falloff]
+        layer = BankEvents(Fake(hierarchy=Hierarchy140(entries))).events[0].layers[0]
+        self.assertEqual((layer.gain, layer.delay, layer.loops, layer.reach), (-2.0, 1.5, True, 80.0))
 
 if __name__ == "__main__":
     unittest.main()

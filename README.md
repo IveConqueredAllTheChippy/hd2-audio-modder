@@ -32,6 +32,10 @@ zip with **Open a mod**.
   all the files. They take turns.
 - Give sounds your own names, which the search finds. They are kept in `sound_names.json`.
 - Show only what you changed.
+- Open the sounds of an old version of the game from a version archive (**File > Old Version of the
+  Game**), and bring them back into today's game: old sounds, and the old volume of every layer.
+- Find copies of your changed sounds in other sound banks, and change them too (Tools menu, or a tick
+  when you export). Try it if you still hear the original sound in the game.
 - Change the texts of the game, and export and import them as JSON.
 - Change music tracks, their timing and volume, and videos (with the RAD Video Tools).
 - Combine mods, and update old patches to the current version of the game (Tools menu).
@@ -53,6 +57,22 @@ What all guns have in common is in another sound bank, `weapons_superearth`: the
 The View menu also has the list by sequence and the plain list of sounds.
 
 About one event in six has no known name yet, and is shown with its number.
+
+## Old versions of the game
+
+Some mods are about how a weapon used to sound. If you have a version archive (a folder with `index`
+and `chunks` in it, which BuildArchiver makes), choose it once under **File > Old Version of the
+Game**, then pick a date. The archive is only read. The search now lists what that version had.
+
+- **Use in today's game** opens the same sounds in the installed game and makes them like they were.
+  A sound that was replaced since then gets the old one back. If only the volume of a layer was
+  changed, that is brought back. What the old version didn't have stays, or is silenced if you want.
+- Layers that the game doesn't play anymore can't be added.
+- Don't export a mod directly from an old version: it contains whole sound banks, which may not fit
+  today's game. The program warns you before it does that.
+
+`data/sound_banks.txt` and `data/sound_copies.txt` list the sound banks of the versions and the sounds
+that several banks have in common. The scripts in `tools` make them.
 
 ## Keys
 
@@ -81,7 +101,7 @@ Two folders have to be next to the code:
   `packed_codebooks_aoTuV_603.bin` from the same folder.
 
 `python build.py` makes a release zip. The tests that don't need the game are
-`python -m unittest tests/core_test.py tests/app_layer_test.py tests/audio_clip_test.py tests/import_test.py tests/interface_test.py tests/sound_events_test.py`.
+`python -m unittest tests/core_test.py tests/app_layer_test.py tests/audio_clip_test.py tests/import_test.py tests/interface_test.py tests/sound_events_test.py tests/versions_test.py`.
 
 ## Thanks
 

@@ -28,6 +28,9 @@ STOP = 0x0103
 VOLUME, PITCH, MAKE_UP_GAIN, INITIAL_DELAY = 0x00, 0x01, 0x05, 0x22
 DELAY_TIME, TRANSITION_TIME, PROBABILITY = 0x3A, 0x3B, 0x3C
 LOOP, ATTENUATION_ID = 0x4A, 0x4B
+# The same ones in the banks of the game before autumn 2025
+PROPERTIES_140 = {VOLUME: 0x00, PITCH: 0x02, MAKE_UP_GAIN: 0x06, INITIAL_DELAY: 0x3B, DELAY_TIME: 0x0F, TRANSITION_TIME: 0x10,
+                  PROBABILITY: 0x11, LOOP: 0x3A, ATTENUATION_ID: 0x46}
 SOUND, ACTION, EVENT, SEQUENCE, SWITCH, BLEND = 0x02, 0x03, 0x04, 0x05, 0x06, 0x09
 MUSIC_SEGMENT, MUSIC_TRACK, MUSIC_SWITCH, MUSIC_SEQUENCE, ATTENUATION = 0x0A, 0x0B, 0x0C, 0x0D, 0x0E
 
@@ -68,14 +71,14 @@ def name_of(entry_id: int) -> str:
     return _names.get(entry_id, "")
 
 
-def distance_curve(attenuation) -> list[tuple[float, float]]:
+def distance_curve(attenuation, is_old: bool = False) -> list[tuple[float, float]]:
     """
     (distance in meters, volume from 0 to 1) of an attenuation object
     """
     data = bytes(attenuation.misc)
     position = 22 if data[1] & 1 else 2
     curve_index, = struct.unpack_from("<b", data, position)
-    position += 19
+    position += 7 if is_old else 19 # how many properties can have a curve
     count, position = data[position], position + 1
     if not 0 <= curve_index < count:
         return []
@@ -230,8 +233,7 @@ class BankEvents:
         bank: None gives an empty table
         """
         self.entries = bank.hierarchy.entries if bank is not None else {}
-        # Older banks only occur in old mods, and have other property IDs
-        self.has_properties = bank is not None and type(bank.hierarchy).__name__.endswith("154")
+        self.is_old = bank is not None and type(bank.hierarchy).__name__.endswith("140")
         self.events: list[SoundEvent] = []
         self.by_source: dict[int, list[tuple[SoundEvent, Layer]]] = {}
         self.by_entry: dict[int, list[SoundEvent]] = {}
@@ -293,12 +295,12 @@ class BankEvents:
             if action.ulActionType == STOP:
                 event.stops[action.idExt] = self._time(action, TRANSITION_TIME)
             elif action.ulActionType in PLAY and target is not None:
-                probability = self._property(action.propBundle, PROBABILITY, 100.0) if self.has_properties else 100.0
+                probability = self._property(action.propBundle, PROBABILITY, 100.0)
                 self._add_layers(event, target, (), self._time(action, DELAY_TIME), probability, set())
         return event
 
     def _time(self, action, property_id) -> float:
-        return self._property(action.propBundle, property_id, 0, "<i")/1000 if self.has_properties else 0.0
+        return self._property(action.propBundle, property_id, 0, "<i")/1000
 
     def _add_layers(self, event, entry, conditions, delay, probability, seen):
         key = (entry.get_id(), conditions)
@@ -336,8 +338,9 @@ class BankEvents:
             entry = self.entries.get(entry.get_parent_id())
         return result
 
-    @staticmethod
-    def _property(bundle, property_id, default, kind="<f"):
+    def _property(self, bundle, property_id, default, kind="<f"):
+        if self.is_old:
+            property_id = PROPERTIES_140[property_id]
         for known_id, value in zip(bundle.pIDs, bundle.pValues):
             if known_id == property_id:
                 return struct.unpack(kind, value)[0]
@@ -345,14 +348,16 @@ class BankEvents:
 
     def _own(self, entry, property_id, default=0.0, kind="<f"):
         params = getattr(entry, "baseParam", None)
-        if params is None or not self.has_properties:
+        if params is None:
             return default
         return self._property(params.propBundle, property_id, default, kind)
 
     def _random(self, entry, property_id, rng) -> float:
         params = getattr(entry, "baseParam", None)
-        if params is None or not self.has_properties:
+        if params is None:
             return 0.0
+        if self.is_old:
+            property_id = PROPERTIES_140[property_id]
         for known_id, (low, high) in zip(params.rangePropBundle.pIDs, params.rangePropBundle.rangedValues):
             if known_id == property_id:
                 return rng.uniform(low, high)
@@ -370,13 +375,13 @@ class BankEvents:
         return len(data) > 1 and bool(data[0] & 0b10) and bool(data[1] & 0b1000)
 
     def curve(self, entry) -> list[tuple[float, float]]:
-        if not self.has_properties or not self.depends_on_distance(entry):
+        if not self.depends_on_distance(entry):
             return []
         for parent in self.parents(entry):
             attenuation = self.entries.get(self._own(parent, ATTENUATION_ID, 0, "<I"))
             if attenuation is not None and attenuation.hierarchy_type == ATTENUATION:
                 try:
-                    return distance_curve(attenuation)
+                    return distance_curve(attenuation, self.is_old)
                 except (struct.error, IndexError):
                     return []
         return []

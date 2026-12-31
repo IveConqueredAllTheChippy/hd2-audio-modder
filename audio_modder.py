@@ -51,6 +51,10 @@ from env import *
 import env
 from const import *
 from graph import *
+import slim
+import old_sounds
+import sound_copies
+from bank_list import BankList, readable_name
 from slim import slim_init
 import wem_encoder
 import mod_package
@@ -59,6 +63,8 @@ from event_panel import ClipCache, SoundEventWindow
 from sound_events import SOUND_ROWS_HEADER, BankEvents, name_of, sound_rows
 from editor import SoundEditor, Tooltip
 from labels import SoundLabels
+from version_archive import Build, VersionArchive, find_archive
+from version_panel import UseOldSoundsWindow, VersionBar, VersionWindow
 from waveform import PALETTES, WaveformView, format_time
 from log import logger
 
@@ -66,7 +72,7 @@ import sys #added by pito
 
 WINDOW_WIDTH = 1480
 WINDOW_HEIGHT = 848
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 ICON = os.path.join(DIR, "icon.ico")
 SHARED_WEAPON_ARCHIVE = "e75f556a740e00c9" # has the sound bank content/audio/weapons_superearth
 SHARED_WEAPON_EVENT = "wep_reflection_ar"
@@ -561,7 +567,11 @@ class ExportWindow:
     Asks for the name and so on of the mod that is exported
     """
 
-    def __init__(self, parent, details: dict, callback):
+    def __init__(self, parent, details: dict, callback, copies: list[str] | None = None):
+        """
+        callback: gets the details, and if the copies have to be changed too
+        copies: other sound banks that have some of the changed sounds
+        """
         self.callback = callback
         self.icon = details.get("icon", "")
         if not os.path.exists(self.icon):
@@ -585,6 +595,13 @@ class ExportWindow:
         ttk.Button(icon_frame, text="Choose a picture...", command=self.choose_icon).pack(side="left")
         self.icon_label = ttk.Label(icon_frame, text=os.path.basename(self.icon) or "No picture")
         self.icon_label.pack(side="left", padx=8)
+        self.with_copies = tkinter.BooleanVar(self.root, False)
+        if copies:
+            names = ", ".join(copies[:4]) + (f" and {len(copies) - 4} more" if len(copies) > 4 else "")
+            ttk.Checkbutton(frame, text=f"Also change the copies of these sounds in {len(copies)} other sound bank{'s' if len(copies) > 1 else ''}",
+                            variable=self.with_copies).pack(anchor="w", pady=(14, 0))
+            ttk.Label(frame, font=("Segoe UI", 9), wraplength=480, justify="left", text=f"{names}. Try this if you still hear the original sound in the game. "
+                      "It makes the mod bigger.").pack(anchor="w", padx=(24, 0))
         button_frame = ttk.Frame(frame)
         button_frame.pack(fill="x", pady=(16, 0))
         ttk.Button(button_frame, text="Export", style="Accent.TButton", command=self.export).pack(side="right")
@@ -607,8 +624,9 @@ class ExportWindow:
             showwarning(parent=self.root, title="Export mod", message="Give your mod a name first.")
             return
         details = {"name": name, "description": self.description.get("1.0", "end").strip(), "icon": self.icon}
+        with_copies = self.with_copies.get()
         self.root.destroy()
-        self.callback(details)
+        self.callback(details, with_copies)
 
 class ChoiceWindow:
 
@@ -1443,7 +1461,7 @@ class ArchiveSearch(ttk.Entry):
             else:
                 unique: set[str] = set()
                 for entry in self.entries.values():
-                    match = entry.archive.find(query) != -1 or \
+                    match = entry.archive.find(query) != -1 or entry.name.lower().find(query) != -1 or \
                             entry.friendlyname.lower().find(query) != -1
                     if not match or entry.name in unique:
                         continue
@@ -1475,7 +1493,7 @@ class ArchiveSearch(ttk.Entry):
         else:
             unique: set[str] = set()
             for entry in self.entries.values():
-                match = entry.archive.find(query) != -1 or \
+                match = entry.archive.find(query) != -1 or entry.name.lower().find(query) != -1 or \
                         entry.friendlyname.lower().find(query) != -1
                 if not match or entry.name in unique:
                     continue
@@ -1710,6 +1728,9 @@ class MainWindow:
                  lookup_store: db.LookupStore | None):
         self.app_state = app_state
         self.name_lookup = lookup_store
+        self.bank_list = BankList(lookup_store)
+        self.version_archive: VersionArchive | None = None
+        self.version: Build | None = None # None is the installed game
         self.sound_handler = SoundHandler.get_instance()
         self.watched_paths = []
         self.dump_limit: asyncio.Semaphore | None = None
@@ -1759,11 +1780,8 @@ class MainWindow:
         self.archive_box = Frame(open_box)
         self.archive_box.pack(anchor="w", pady=(2, 0))
         self.no_game_button = None
-        if os.path.exists(GAME_FILE_LOCATION):
-            self.init_archive_search_bar()
-        else:
-            self.no_game_button = ttk.Button(self.archive_box, text="Choose the game folder...", style="Accent.TButton", command=self.choose_game_folder)
-            self.no_game_button.pack(side="left")
+        self.archive_search = None
+        self.update_archive_box()
 
         search_box = Frame(self.top_bar)
         search_box.pack(side="left")
@@ -1794,6 +1812,8 @@ class MainWindow:
         import_button = ttk.Button(import_box, text="Open a mod...", command=self.import_patch)
         import_button.pack(pady=(2, 0))
         Tooltip(import_button, "Continue with a mod that was made before: choose its .zip or .patch_0 file")
+
+        self.version_bar = VersionBar(self.root, on_use=self.use_old_sounds, on_back=partial(self.open_version, None))
 
         self.window = PanedWindow(self.root, orient=HORIZONTAL, borderwidth=0)
         self.window.config(sashwidth=6, sashrelief="flat", opaqueresize=False)
@@ -1888,7 +1908,7 @@ class MainWindow:
         self.tools_menu = Menu(self.menu, tearoff=0)
         self.load_archive_menu.add_command(
             label="From HD2 Data Folder", accelerator="Ctrl+O",
-            command=lambda: self.load_archive(initialdir=self.app_state.game_data_path)
+            command=self.open_from_game_folder
         )
         self.load_archive_menu.add_command(
             label="From File Explorer",
@@ -1920,6 +1940,7 @@ class MainWindow:
             menu=self.recent_file_menu,
             label="Open Recent"
         )
+        self.file_menu.add_command(label="Old Version of the Game...", command=self.choose_version)
 
         self.file_menu.add_separator()
 
@@ -1954,6 +1975,7 @@ class MainWindow:
 
         self.tools_menu.add_command(label="Sound List as Spreadsheet (.csv)", command=self.export_sound_list)
         self.tools_menu.add_command(label="Batch Migrate Patch Files", command=self.batch_migrate_patch)
+        self.tools_menu.add_command(label="Change Copies in Other Sound Banks", command=self.change_copies)
         if self.name_lookup is not None:
             self.tools_menu.add_command(label="Combine Mods", command=self.combine_mods)
         
@@ -2047,17 +2069,27 @@ class MainWindow:
     def on_ctrl_n(self, event):
         if not self.check_unsaved("You have unsaved changes, are you sure you want to clear?"):
             return
+        self.start_new_project()
+
+    def start_new_project(self):
         self.mod_handler.delete_mod(self.mod_handler.get_active_mod())
         self.reset_unsaved_changes()
         self.mod_handler.create_new_mod("default")
         self.create_view()
 
     def on_ctrl_a(self, event):
-        if not isinstance(event.widget, (tkinter.Entry, tkinter.Text)) and hasattr(self, "archive_search"):
+        if not isinstance(event.widget, (tkinter.Entry, tkinter.Text)) and self.archive_search is not None:
             self.archive_search.focus_set()
 
     def on_ctrl_o(self, event):
-        self.load_archive(initialdir=self.app_state.game_data_path)
+        self.open_from_game_folder()
+
+    def open_from_game_folder(self):
+        if self.version is None:
+            self.load_archive(initialdir=self.app_state.game_data_path)
+        else: # its files can only be read by this program
+            self.archive_search.focus_set()
+            self.archive_search.show_list("")
 
     def on_ctrl_s(self, event):
         self.write_patch()
@@ -2181,9 +2213,9 @@ class MainWindow:
     @callback
     def combine_mods_soundbank_lookup(self, files, archives, missing_soundbank_ids, mod):
         for soundbank_id in missing_soundbank_ids:
-            r = self.name_lookup.lookup_soundbank(soundbank_id)
-            if r.success:
-                archives.add(r.archive)
+            archive = self.bank_list.find(soundbank_id, self.game_has)
+            if archive:
+                archives.add(archive)
             else:
                 self.combine_mods_cleanup()
                 raise LookupError(f"Sound bank {soundbank_id} isn't in the list of known sound banks, so the mods can't be combined automatically. "
@@ -2293,10 +2325,10 @@ class MainWindow:
         if patch_content.get_text_banks():
             archives.add("9ba626afa44a3aa3")
         for soundbank_id, bank in patch_content.get_wwise_banks().items():
-            r = self.name_lookup.lookup_soundbank(soundbank_id) if self.name_lookup is not None else None
-            if r is None or not r.success:
+            archive = self.bank_list.find(soundbank_id, self.game_has)
+            if not archive:
                 raise LookupError(f"Unable to locate archive for soundbank {bank.dep.data}")
-            archives.add(r.archive)
+            archives.add(archive)
         for archive in archives:
             if not migration_mod.load_archive_file(os.path.join(self.app_state.game_data_path, archive)):
                 raise ValueError(f"Unable to load archive {archive}")
@@ -2759,15 +2791,8 @@ class MainWindow:
         self.observer.start()
 
     def init_archive_search_bar(self):
-        if self.name_lookup == None:
-            soundbanks = []
-        else:
-            soundbanks = self.name_lookup.query_soundbanks()
-        entries: dict[str, LookupResult] = {
-                bank.id: bank
-                for bank in sorted(soundbanks, key=lambda bank: bank.friendlyname.lower())}
         self.archive_search = ArchiveSearch("{1} || {0}", 
-                                            entries=entries,
+                                            entries=self.find_banks(),
                                             on_select_cb=self.on_archive_search_bar_return,
                                             master=self.archive_box,
                                             width=46)
@@ -2783,27 +2808,242 @@ class MainWindow:
         self.category_search.bind("<<ComboboxSelected>>",
                                   self.on_category_search_bar_select)
 
+    def update_archive_box(self):
+        """
+        Show the sound banks of the version of the game that is open
+        """
+        if self.version is None and not os.path.exists(self.app_state.game_data_path):
+            if self.archive_search is not None:
+                self.archive_search.destroy()
+                self.category_search.destroy()
+                self.archive_search = None
+            if self.no_game_button is None:
+                self.no_game_button = ttk.Button(self.archive_box, text="Choose the game folder...", style="Accent.TButton", command=self.choose_game_folder)
+                self.no_game_button.pack(side="left")
+            return
+        if self.no_game_button is not None:
+            self.no_game_button.destroy()
+            self.no_game_button = None
+        if self.archive_search is None:
+            self.init_archive_search_bar()
+        else:
+            self.archive_search.delete(0, "end")
+            self.archive_search.set_entries(self.find_banks(self.archive_search.language))
+
+    def find_banks(self, language: str = "") -> dict[str, db.LookupResult]:
+        banks = self.bank_list.query(language, self.version_has, self.version.date if self.version is not None else "")
+        return {bank.id: bank for bank in sorted(banks, key=lambda bank: bank.friendlyname.lower())}
+
+    @staticmethod
+    def game_has(archive: str) -> bool:
+        """
+        If the installed game has an archive
+        """
+        game = slim.get_game()
+        return game is None or game.has(archive)
+
+    def version_has(self, archive: str) -> bool:
+        """
+        The same for the version that is open
+        """
+        version = slim.get_version(self.data_path) if self.version is not None else None
+        return version.has(archive) if version is not None else self.game_has(archive)
+
+    @property
+    def data_path(self) -> str:
+        """
+        The folder of the version that is open. For an old one it doesn't exist, but slim can read from it.
+        """
+        return self.version_archive.folder_of(self.version) if self.version is not None else self.app_state.game_data_path
+
     def on_archive_search_bar_return(self, value: str):
         splits = value.split(" || ")
-        archive_file = os.path.join(self.app_state.game_data_path, splits[-1])
+        archive_file = os.path.join(self.data_path, splits[-1])
         self.load_archive(initialdir="", archive_file=archive_file)
 
     def on_category_search_bar_select(self, event):
-        if self.name_lookup == None:
-            soundbanks = []
-        else:
-            category = self.category_search.get()
-            if category == ALL_LANGUAGES:
-                category = ""
-            self.archive_search.language = category
-            soundbanks = self.name_lookup.query_soundbanks(language=category)
-        entries: dict[str, LookupResult] = {
-                bank.id: bank
-                for bank in sorted(soundbanks, key=lambda bank: bank.friendlyname.lower())}
-        self.archive_search.set_entries(entries)
+        category = self.category_search.get()
+        if category == ALL_LANGUAGES:
+            category = ""
+        self.archive_search.language = category
+        self.archive_search.set_entries(self.find_banks(category))
         self.archive_search.focus_set()
         self.category_search.selection_clear()
-        
+
+    # --- old versions of the game
+
+    def choose_version(self):
+        if self.version_archive is None and os.path.isdir(self.app_state.archive_path):
+            try:
+                self.version_archive = find_archive(self.app_state.archive_path)
+            except ValueError as e:
+                logger.warning(f"{self.app_state.archive_path}: {e}")
+        VersionWindow(self.root, self.version_archive, self.version, self.choose_version_archive, self.open_version)
+
+    def choose_version_archive(self, parent) -> VersionArchive | None:
+        path = filedialog.askdirectory(parent=parent, mustexist=True, title="Choose the version archive")
+        if not path:
+            return None
+        try:
+            archive = find_archive(path)
+        except ValueError as e:
+            showerror(parent=parent, title="Version archive", message=str(e))
+            return None
+        self.app_state.archive_path = archive.folder
+        if self.version is None: # otherwise the version that is open still needs the other one
+            self.version_archive = archive
+        self.app_state.save_config()
+        return archive
+
+    def open_version(self, build: Build | None, archive: VersionArchive | None = None):
+        """
+        build: None is the installed game
+        """
+        archive = archive or self.version_archive
+        if build == self.version and archive is self.version_archive:
+            return
+        if not self.check_unsaved("You have unsaved changes, and another version of the game starts a new project. Are you sure?"):
+            return
+        self.kill_sound()
+        if build is None:
+            self.version_opened(None, archive)
+        else:
+            self.task_manager.schedule(name=f"Opening the version of {build.name}", callback=self.version_opened, task=self.open_version_task, build=build, archive=archive)
+
+    @task
+    def open_version_task(self, build: Build, archive: VersionArchive):
+        folder = archive.folder_of(build)
+        if slim.get_version(folder) is None:
+            slim.add_version(folder, archive.open_build(build))
+        return build, archive
+
+    @callback
+    def version_opened(self, build: Build | None, archive: VersionArchive | None):
+        self.version, self.version_archive = build, archive
+        self.start_new_project()
+        if build is None:
+            self.version_bar.hide()
+        else:
+            self.version_bar.show(build, side="top", fill="x", padx=10, pady=(4, 0), after=self.top_bar)
+        self.update_archive_box()
+
+    def selected_events(self) -> list:
+        events = [self.event_of(item) for item in self.treeview.selection()]
+        return list({id(event): event for event in events if event is not None}.values())
+
+    def use_old_sounds(self):
+        if not self.mod_handler.get_active_mod().get_wwise_banks():
+            showwarning(parent=self.root, title="Use in today's game", message="Open the sounds of a weapon or something else first: choose it from the list at the top left.")
+            return
+        if not os.path.exists(self.app_state.game_data_path):
+            showwarning(parent=self.root, title="Use in today's game", message="The folder of the installed game isn't known. Choose it in Options > Settings.")
+            return
+        events = self.selected_events()
+        chosen: dict[int, set[int]] = {}
+        for bank in self.mod_handler.get_active_mod().get_wwise_banks().values():
+            ids = {event.id for event in events if event.bank is self.get_events(bank)}
+            if ids:
+                chosen[bank.get_id()] = ids
+        UseOldSoundsWindow(self.root, self.version, [event.name for event in events], partial(self.save_old_sounds, chosen))
+
+    def save_old_sounds(self, chosen: dict[int, set[int]], only_chosen: bool, with_volumes: bool, silence_new: bool):
+        self.kill_sound()
+        self.task_manager.schedule(name="Remembering the old sounds", callback=self.old_sounds_saved, task=self.save_old_sounds_task,
+                                   chosen=chosen if only_chosen else None, options={"with_volumes": with_volumes, "silence_new": silence_new})
+
+    @task
+    def save_old_sounds_task(self, chosen, options):
+        saved = old_sounds.save_sounds(self.mod_handler.get_active_mod(), self.get_events, chosen)
+        # A sound bank can be in another archive today
+        archives = {self.bank_list.find(bank_id, self.game_has) for bank_id in saved.banks} - {""}
+        if chosen is None:
+            archives |= set(filter(self.game_has, saved.archives))
+        if not archives:
+            raise ValueError("These sound banks aren't in today's game anymore.")
+        return saved, sorted(archives), options
+
+    @callback
+    def old_sounds_saved(self, saved, archives, options):
+        self.version_opened(None, self.version_archive)
+        self.task_manager.schedule(name="Loading today's sounds", callback=self.load_archive_task_finished, task=self.load_archive_task,
+                                   archive_files=[os.path.join(self.data_path, archive) for archive in archives])
+        self.task_manager.schedule(name="Using the old sounds", callback=self.old_sounds_used, task=self.use_old_sounds_task, saved=saved, options=options)
+
+    @task
+    def use_old_sounds_task(self, saved, options):
+        mod = self.mod_handler.get_active_mod()
+        if not mod.get_wwise_banks():
+            raise ValueError("Today's sounds could not be opened.")
+        plan = old_sounds.make_plan(saved, mod, self.get_events, **options)
+        old_sounds.apply_plan(saved, plan, mod)
+        return plan
+
+    @callback
+    def old_sounds_used(self, plan):
+        self.create_view() # with the new volumes
+        self.check_modified()
+        self.show_info_window()
+        tkinter.messagebox.showinfo(parent=self.root, title="Use in today's game", message=old_sounds.describe(plan))
+
+    def confirm_old_version(self) -> bool:
+        """
+        Before a mod is saved
+        """
+        return self.version is None or askokcancel(
+            parent=self.root, title="Old version of the game", icon="warning", default="cancel",
+            message=f"These sounds are from the version of {self.version.date}. A mod contains whole sound banks, so in today's game newer sounds "
+                    "can be missing or it may not work at all.\n\nThe button \"Use in today's game\" makes a mod that fits. Save this one anyway?")
+
+    # --- copies of sounds in other banks
+
+    def find_copies(self) -> dict[str, str]:
+        """
+        Archives of the installed game that have copies of changed sounds, and the names of the sound banks in them
+        """
+        mod = self.mod_handler.get_active_mod()
+        if self.version is not None:
+            return {}
+        names = {bank.id: bank.friendlyname for bank in self.bank_list.query(has=self.game_has)}
+        archives: dict[str, list[str]] = {}
+        for bank_id in sound_copies.other_banks(sound_copies.changed_sounds(mod), mod.get_wwise_banks()):
+            archive = self.bank_list.find(bank_id, self.game_has)
+            if archive and archive not in mod.get_game_archives():
+                archives.setdefault(archive, []).append(names.get(str(bank_id), str(bank_id)))
+        return {archive: ", ".join(banks) for archive, banks in archives.items()}
+
+    def change_copies(self):
+        if self.version is not None or not sound_copies.changed_sounds(self.mod_handler.get_active_mod()):
+            showwarning(parent=self.root, title="Copies in other sound banks", message="Change some sounds of today's game first." if self.version is None else
+                        "This only works with today's game.")
+            return
+        copies = self.find_copies()
+        if not copies:
+            tkinter.messagebox.showinfo(parent=self.root, title="Copies in other sound banks", message="The sounds that you changed are in no other sound bank.")
+            return
+        names = list(copies.values())
+        if askokcancel(parent=self.root, title="Copies in other sound banks", message="Some of the sounds that you changed are also in:\n\n    " + "\n    ".join(names[:12])
+                       + (f"\n    and {len(names) - 12} more" if len(names) > 12 else "") + "\n\nIt isn't known yet which one the game plays when they differ. "
+                       "Open these too, and change them in the same way? It makes the mod bigger."):
+            self.include_copies(list(copies))
+
+    def include_copies(self, archives: list[str]):
+        self.kill_sound()
+        self.task_manager.schedule(name="Changing the copies", callback=self.copies_included, task=self.include_copies_task, archives=archives)
+
+    @task
+    def include_copies_task(self, archives: list[str]):
+        failed = sound_copies.include_copies(self.mod_handler.get_active_mod(), [os.path.join(self.app_state.game_data_path, archive) for archive in archives])
+        return (failed,)
+
+    @callback
+    def copies_included(self, failed: list[str]):
+        self.create_view()
+        self.check_modified()
+        self.show_info_window()
+        if failed:
+            showwarning(parent=self.root, title="Copies in other sound banks", message="These archives could not be opened, so nothing was changed in them:\n\n"
+                        + "\n".join(os.path.basename(archive) for archive in failed))
+
     def targeted_import(self, targets):
         """
         Several files take turns: with 3 files and 7 sounds, every file is used 2 or 3 times
@@ -3402,7 +3642,7 @@ class MainWindow:
         The sounds that all guns have in common, such as the echo of a shot
         """
         self.show_after_loading = SHARED_WEAPON_EVENT
-        self.load_archive(archive_file=os.path.join(self.app_state.game_data_path, SHARED_WEAPON_ARCHIVE))
+        self.load_archive(archive_file=os.path.join(self.data_path, SHARED_WEAPON_ARCHIVE))
 
     def confirm_shared(self, events: list, sources: list[int]) -> bool:
         """
@@ -3476,9 +3716,9 @@ class MainWindow:
     def bank_name(self, bank: WwiseBank) -> str:
         if self.name_lookup is not None:
             known = self.name_lookup.lookup_soundbank(str(bank.get_id()))
-            if known.success:
+            if known.success and known.friendlyname != known.name:
                 return known.friendlyname if known.language == "none" else f"{known.friendlyname} ({known.language})"
-        return bank.dep.data.strip("\x00")
+        return readable_name(bank.dep.data.strip("\x00"), str(bank.get_id()))
 
     def create_hierarchy_view(self, new_game_archive=None):
         self.show_hidden_items()
@@ -3593,6 +3833,8 @@ class MainWindow:
             self.search_label['text'] = ""
 
     def update_recent_files(self, filepath):
+        if slim.get_version(os.path.dirname(filepath)) is not None:
+            return # can only be opened again after its version
         try:
             self.app_state.recent_files.remove(os.path.normpath(filepath))
         except ValueError:
@@ -3914,10 +4156,8 @@ class MainWindow:
             slim_init(path)
         except Exception:
             logger.exception("Unable to initialize slim decompression module; game data path may be invalid")
-        if self.no_game_button is not None:
-            self.no_game_button.destroy()
-            self.no_game_button = None
-            self.init_archive_search_bar()
+        if self.version is None:
+            self.update_archive_box()
 
     def update_help(self):
         if self.treeview.get_children() or self.hidden_items:
@@ -3959,14 +4199,19 @@ class MainWindow:
         if not mod_package.has_changes(mod):
             showwarning(parent=self.root, title="Export mod", message="Nothing was changed yet. Replace or edit a sound first.")
             return
-        ExportWindow(self.root, self.app_state.last_mod, self.export_mod_to)
+        if not self.confirm_old_version():
+            return
+        copies = self.find_copies()
+        ExportWindow(self.root, self.app_state.last_mod, partial(self.export_mod_to, list(copies)), list(copies.values()))
 
-    def export_mod_to(self, details: dict):
+    def export_mod_to(self, copies: list[str], details: dict, with_copies: bool):
         path = filedialog.asksaveasfilename(parent=self.root, title="Save the mod", initialfile=f"{mod_package.safe_file_name(details['name'])}.zip",
                                             defaultextension=".zip", filetypes=[("Mod", "*.zip")])
         if not path:
             return
         self.app_state.last_mod = details
+        if with_copies:
+            self.include_copies(copies)
         mod = self.mod_handler.get_active_mod()
         self.task_manager.schedule(name="Exporting mod", callback=partial(self.export_mod_finished, path),
                                    task=task(partial(mod_package.write_package, mod, path, **details)))
@@ -3993,6 +4238,8 @@ class MainWindow:
 
     def write_separate_patches(self):
         self.kill_sound()
+        if not self.confirm_old_version():
+            return
         output_folder = filedialog.askdirectory(title="Save Patch File", mustexist=True)
         if not output_folder:
             return
@@ -4002,6 +4249,8 @@ class MainWindow:
         
     def write_patch(self):
         self.kill_sound()
+        if not self.confirm_old_version():
+            return
         output_file = filedialog.asksaveasfilename(title="Save Patch File", initialfile="9ba626afa44a3aa3.patch_0", filetypes=[("Patch File", "*.patch_*")])
         if not output_file:
             return
@@ -4055,17 +4304,17 @@ class MainWindow:
         missing_soundbanks = set()
         if len(new_archive.text_banks) > 0 and "9ba626afa44a3aa3" not in self.mod_handler.get_active_mod().get_game_archives().keys():
             archives.add("9ba626afa44a3aa3")
-        if self.name_lookup is not None and os.path.exists(self.app_state.game_data_path):
+        if self.version is not None or os.path.exists(self.app_state.game_data_path):
             for soundbank_id in missing_soundbank_ids:
-                r = self.name_lookup.lookup_soundbank(soundbank_id)
-                if r.success:
-                    archives.add(r.archive)
+                archive = self.bank_list.find(soundbank_id, self.version_has, self.version.date if self.version is not None else "")
+                if archive:
+                    archives.add(archive)
                 else:
                     missing_soundbanks.add(new_archive.get_wwise_banks()[soundbank_id])
         #if len(missing_soundbanks) > 0:
         #    showwarning(title="Missing Soundbanks", message="Could not automatically load all soundbanks in the patch; it may be outdated. Please ensure any needed archives are manually loaded before importing this patch.\n" + "\n".join([bank.dep.data.replace("\x00", "") for bank in missing_soundbanks]))
         for archive in archives:
-            archive = os.path.join(self.app_state.game_data_path, archive)
+            archive = os.path.join(self.data_path, archive)
             self.task_manager.schedule(name=f"Loading Archive {os.path.basename(archive)}", callback=self.import_patch_load_archive_finished, task=self.load_archive_task, archive_files=[archive])
         reload_view = False
         for video in new_archive.video_sources.values():
